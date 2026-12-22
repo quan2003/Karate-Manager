@@ -27,6 +27,7 @@ import { useOnboarding } from "../context/OnboardingContext";
 import appIcon from "../assets/icon.png";
 import { BRONZE_MODES } from "../domain/bronzeMode.js";
 import { suggestTournamentTier, TOURNAMENT_TIER_OPTIONS } from "../utils/rankingTier.js";
+import { syncPublishedTournamentMetadata } from "../services/supabaseService";
 import { isSingleBronzeCoreEnabled } from "../domain/bronzeIntegration.js";
 import "./HomePage.css";
 
@@ -57,6 +58,7 @@ export default function HomePage() {
     endDate: new Date().toISOString().split("T")[0],
     location: "",
     isPublic: false,
+    isSchoolTournament: false,
     identityRegistryEnabled: true,
     default_bronze_mode: BRONZE_MODES.DUAL_BRONZE,
     defaultEligibilityPolicy: { version: 1 },
@@ -92,6 +94,7 @@ export default function HomePage() {
       endDate: new Date().toISOString().split("T")[0],
       location: "",
       isPublic: false,
+      isSchoolTournament: false,
       identityRegistryEnabled: true,
       default_bronze_mode: BRONZE_MODES.DUAL_BRONZE,
       defaultEligibilityPolicy: { version: 1 },
@@ -116,6 +119,7 @@ export default function HomePage() {
           new Date().toISOString().split("T")[0],
         location: tournament.location || "",
         isPublic: tournament.isPublic === true,
+        isSchoolTournament: Boolean(tournament.isSchoolTournament),
         rankingTier: tournament.rankingTier || suggestTournamentTier(tournament.name),
         rankingTierManual: Boolean(tournament.rankingTierManual),
         ...(Object.prototype.hasOwnProperty.call(tournament, "default_bronze_mode")
@@ -136,28 +140,39 @@ export default function HomePage() {
     resetForm();
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (!formData.name.trim()) return;
 
     if (editingTournament) {
+      const updatedPayload = {
+        id: editingTournament.id,
+        ...formData,
+        date: formData.startDate,
+      };
       dispatch({
         type: ACTIONS.UPDATE_TOURNAMENT,
-        payload: {
-          id: editingTournament.id,
-          ...formData,
-          date: formData.startDate,
-        },
+        payload: updatedPayload,
       });
-    } else {
-      dispatch({
-        type: ACTIONS.ADD_TOURNAMENT,
-        payload: {
-          ...formData,
-          date: formData.startDate,
-        },
-      });
+      handleCloseModal();
+      const syncResult = await syncPublishedTournamentMetadata(updatedPayload);
+      if (syncResult?.published && !syncResult.success) {
+        alert(
+          `⚠️ Đã lưu giải đấu trên máy, nhưng chưa cập nhật được cấu hình link đăng ký trên Cloud (${syncResult.message || "lỗi quyền cập nhật RLS"}).
+
+Vui lòng kiểm tra RLS policy UPDATE của bảng tournaments_config hoặc bấm Cập nhật lại trong Link đăng ký trực tiếp.`
+        );
+      }
+      return;
     }
+
+    dispatch({
+      type: ACTIONS.ADD_TOURNAMENT,
+      payload: {
+        ...formData,
+        date: formData.startDate,
+      },
+    });
 
     handleCloseModal();
   };
@@ -302,6 +317,7 @@ export default function HomePage() {
       events: krtFormData.events,
       startTime: new Date(krtFormData.startTime).toISOString(),
       endTime: new Date(krtFormData.endTime).toISOString(),
+      isSchoolTournament: Boolean(selectedTournament.isSchoolTournament),
     });
 
     const validation = validateKrtData(krtData);
@@ -477,7 +493,11 @@ export default function HomePage() {
         
         if (result.success && result.data.length > 0) {
           for (const submission of result.data) {
-            const data = submission.data;
+            const data =
+              typeof submission.data === "string"
+                ? JSON.parse(submission.data)
+                : submission.data;
+            if (!data) continue;
             const clubName = data.clubName || data.coachName || "Chưa Rõ";
  
             // 1. Cập nhật thông tin đoàn
@@ -504,8 +524,11 @@ export default function HomePage() {
               const athletesByCat = {};
               data.athletes.forEach(a => {
                 if (!athletesByCat[a.eventId]) athletesByCat[a.eventId] = [];
-                a.club = a.club || clubName;
-                athletesByCat[a.eventId].push(a);
+                athletesByCat[a.eventId].push({
+                  ...a,
+                  club: a.club || clubName,
+                  registrationSourceId: a.registrationSourceId || a.cloudAthleteId || a.id || null,
+                });
               });
  
               Object.keys(athletesByCat).forEach(categoryId => {
@@ -963,6 +986,17 @@ export default function HomePage() {
                 ))}
               </div>
             )}
+            <div className="input-group">
+              <label className="checkbox-label" style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(formData.isSchoolTournament)}
+                  onChange={(e) => setFormData((prev) => ({ ...prev, isSchoolTournament: e.target.checked }))}
+                />
+                <span>Giải học sinh (thêm trường nhập Trường, Lớp cho VĐV)</span>
+              </label>
+              <small>Chỉ bật cho các giải học sinh cần nhập và in Trường, Lớp; bảng tổng sắp vẫn theo Đơn vị.</small>
+            </div>
             <div className="modal-actions">
               <button
                 type="button"

@@ -28,6 +28,13 @@ import {
   isTeamCategory,
   getTeamsFromAthletes,
 } from "../utils/teamDraw.js";
+import {
+  normalizeClubComparisonKey,
+  normalizeClubAliasKey,
+  resolveCanonicalClubName,
+  renameTeamLabelForClub,
+  normalizeResultClubReferences,
+} from "../utils/clubNameNormalization.js";
 
 // Auto-backup counter to avoid backing up too frequently
 let autoBackupCounter = 0;
@@ -45,15 +52,43 @@ const initialState = {
   currentCategory: null,
 };
 
-function normalizeCategoryImportKey(value) {
-  return String(value || "")
-    .trim()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/đ/g, "d")
-    .replace(/Đ/g, "d")
-    .toLowerCase()
-    .replace(/\s+/g, " ");
+const normalizeCategoryImportKey = normalizeClubComparisonKey;
+
+function getCanonicalTournamentClubs(tournament = {}) {
+  const clubNameAliases = tournament.clubNameAliases || {};
+  return Array.from(
+    new Set(
+      (tournament.categories || [])
+        .flatMap((category) => category.athletes || [])
+        .map((athlete) => resolveCanonicalClubName(athlete.club, [], clubNameAliases))
+        .filter(Boolean),
+    ),
+  );
+}
+
+function normalizeTournamentClubReferences(tournament) {
+  const clubNameAliases = tournament.clubNameAliases || {};
+  const canonicalClubs = getCanonicalTournamentClubs(tournament);
+  if (canonicalClubs.length === 0) return tournament;
+
+  const categoryResults = Object.fromEntries(
+    Object.entries(tournament.categoryResults || {}).map(([categoryId, result]) => [
+      categoryId,
+      normalizeResultClubReferences(result, canonicalClubs, clubNameAliases),
+    ]),
+  );
+
+  const categories = (tournament.categories || []).map((category) => ({
+    ...category,
+    athletes: (category.athletes || []).map((athlete) => ({
+      ...athlete,
+      ...(athlete.club
+        ? { club: resolveCanonicalClubName(athlete.club, canonicalClubs, clubNameAliases) }
+        : {}),
+    })),
+  }));
+
+  return { ...tournament, categories, categoryResults };
 }
 
 function findKnownClubId(tournaments, clubName) {
@@ -68,6 +103,27 @@ function findKnownClubId(tournaments, clubName) {
     }
   }
   return null;
+}
+
+function ensureAthleteProfileIdentity(athlete) {
+  if (!athlete || typeof athlete !== "object") return athlete;
+  const stableId = athlete.profileId || athlete.personId || athlete.athleteId || athlete.sourceAthleteId || athlete.id;
+  if (!stableId || (athlete.profileId && athlete.athleteId)) return athlete;
+  return {
+    ...athlete,
+    profileId: athlete.profileId || stableId,
+    athleteId: athlete.athleteId || stableId,
+  };
+}
+
+function ensureTournamentAthleteProfileIdentities(tournaments) {
+  return (tournaments || []).map((tournament) => ({
+    ...tournament,
+    categories: (tournament.categories || []).map((category) => ({
+      ...category,
+      athletes: (category.athletes || []).map(ensureAthleteProfileIdentity),
+    })),
+  }));
 }
 
 function buildImportedCategory(
@@ -327,10 +383,11 @@ function renameClubInParticipant(participant, oldClubKey, oldClubName, newClubNa
   };
 
   if (matchesClub && typeof participant.name === "string") {
-    if (participant.name === oldClubName) nextParticipant.name = newClubName;
-    else if (participant.name.startsWith(`${oldClubName} - `)) {
-      nextParticipant.name = `${newClubName}${participant.name.slice(oldClubName.length)}`;
-    }
+    nextParticipant.name = renameTeamLabelForClub(
+      participant.name,
+      oldClubKey,
+      newClubName,
+    );
   }
   return nextParticipant;
 }
@@ -381,6 +438,60 @@ function renameClubRegistration(registrations = {}, oldClubKey, newClubName) {
       }
     : oldRegistration;
   return next;
+}
+
+function renameClubInResult(result, oldClubKey, newClubName) {
+  if (!result || typeof result !== "object") return result;
+  const renamed = Object.fromEntries(
+    Object.entries(result).map(([field, value]) => [
+      field,
+      field.startsWith("club") && normalizeCategoryImportKey(value) === oldClubKey
+        ? newClubName
+        : value,
+    ]),
+  );
+  [
+    ["first", "club1"],
+    ["second", "club2"],
+    ["third1", "club3a"],
+    ["third2", "club3b"],
+  ].forEach(([posField, clubField]) => {
+    const rawClub = result[clubField] || result.awardTeams?.[posField]?.club;
+    if (normalizeCategoryImportKey(rawClub) === oldClubKey && typeof result[posField] === "string") {
+      renamed[posField] = renameTeamLabelForClub(result[posField], oldClubKey, newClubName);
+    }
+  });
+  if (result.awardTeams && typeof result.awardTeams === "object") {
+    renamed.awardTeams = Object.fromEntries(
+      Object.entries(result.awardTeams).map(([position, award]) => {
+        if (!award || typeof award !== "object") return [position, award];
+        const clubMatches = normalizeCategoryImportKey(award.club) === oldClubKey;
+        const members = Array.isArray(award.members)
+          ? award.members.map((member) =>
+              normalizeCategoryImportKey(member?.club) === oldClubKey
+                ? { ...member, club: newClubName }
+                : member,
+            )
+          : award.members;
+        return [
+          position,
+          {
+            ...award,
+            ...(clubMatches
+              ? {
+                  club: newClubName,
+                  ...(typeof award.name === "string"
+                    ? { name: renameTeamLabelForClub(award.name, oldClubKey, newClubName) }
+                    : {}),
+                }
+              : {}),
+            ...(members !== award.members ? { members } : {}),
+          },
+        ];
+      }),
+    );
+  }
+  return renamed;
 }
 
 // Actions
@@ -487,10 +598,18 @@ function tournamentReducer(state, action) {
       }
       break;
     case ACTIONS.LOAD_DATA: {
-      return {
+      // Repair legacy result snapshots once when they are read. Older Desktop
+      // versions renamed the roster but left the saved medal-club fields behind,
+      // which split one club into two rows in the medal table.
+      const tournaments = ensureTournamentAthleteProfileIdentities(
+        action.payload.tournaments,
+      ).map(normalizeTournamentClubReferences);
+      newState = {
         ...state,
         ...action.payload,
+        tournaments,
       };
+      break;
     }
 
     case ACTIONS.ADD_TOURNAMENT:
@@ -511,6 +630,7 @@ function tournamentReducer(state, action) {
               action.payload.startDate ||
               action.payload.date,
             location: action.payload.location,
+            isSchoolTournament: Boolean(action.payload.isSchoolTournament),
             default_bronze_mode:
               action.payload.default_bronze_mode ?? DEFAULT_BRONZE_MODE,
             defaultEligibilityPolicy: action.payload
@@ -794,7 +914,7 @@ function tournamentReducer(state, action) {
 
     case ACTIONS.ADD_ATHLETE: {
       const existingClubId = findKnownClubId(state.tournaments, action.payload.club);
-      const durableProfileId = action.payload.profileId || (action.payload.identityRegistryEnabled === true ? uuidv4() : null);
+      const durableProfileId = action.payload.profileId || action.payload.personId || action.payload.athleteId || uuidv4();
       const newAthlete = {
         id: uuidv4(),
         athleteId: action.payload.athleteId || durableProfileId,
@@ -805,6 +925,8 @@ function tournamentReducer(state, action) {
         gender: action.payload.gender || null,
         birthDate: action.payload.birthDate || null,
         club: action.payload.club,
+        school: String(action.payload.school || "").trim(),
+        athleteClass: String(action.payload.athleteClass || action.payload.className || "").trim(),
         country: action.payload.country || "VN",
         weight: action.payload.weight || null,
         isTeam: action.payload.isTeam || false,
@@ -899,14 +1021,7 @@ function tournamentReducer(state, action) {
           const categoryResults = Object.fromEntries(
             Object.entries(t.categoryResults || {}).map(([categoryId, result]) => [
               categoryId,
-              Object.fromEntries(
-                Object.entries(result || {}).map(([field, value]) => [
-                  field,
-                  field.startsWith("club") && normalizeCategoryImportKey(value) === oldClubKey
-                    ? nextClubName
-                    : value,
-                ]),
-              ),
+              renameClubInResult(result, oldClubKey, nextClubName),
             ]),
           );
 
@@ -920,11 +1035,24 @@ function tournamentReducer(state, action) {
             feePayments[nextClubName] = Boolean(feePayments[nextClubName]) || wasPaid;
           }
 
+          // Keep aliases inside this tournament only. Future result syncs and
+          // older snapshots can therefore resolve the former name without
+          // applying any Huế-specific rule to another tournament.
+          const clubNameAliases = { ...(t.clubNameAliases || {}) };
+          Object.keys(clubNameAliases).forEach((key) => {
+            if (normalizeCategoryImportKey(clubNameAliases[key]) === oldClubKey) {
+              clubNameAliases[key] = nextClubName;
+            }
+          });
+          clubNameAliases[oldClubKey] = nextClubName;
+          clubNameAliases[normalizeClubAliasKey(oldClubName)] = nextClubName;
+
           return {
             ...t,
             categories,
             categoryResults,
             feePayments,
+            clubNameAliases,
             clubRegistrations: renameClubRegistration(
               t.clubRegistrations,
               oldClubKey,
@@ -1282,10 +1410,17 @@ function tournamentReducer(state, action) {
       break;
     }
 
-    case ACTIONS.IMPORT_ATHLETES:
+    case ACTIONS.IMPORT_ATHLETES: {
       // Keep one club ID for every incoming row of the same import, including
       // a brand-new club that does not exist in an earlier tournament yet.
       const incomingClubIds = new Map();
+      const incomingBySourceId = new Map();
+      action.payload.athletes.forEach((a) => {
+        const sourceId = a?.registrationSourceId || a?.cloudAthleteId || a?.id || null;
+        if (sourceId) {
+          incomingBySourceId.set(sourceId, a);
+        }
+      });
       newState = {
         ...state,
         tournaments: state.tournaments.map((t) => ({
@@ -1295,7 +1430,25 @@ function tournamentReducer(state, action) {
               ? {
                   ...c,
                   athletes: [
-                    ...c.athletes,
+                    ...c.athletes.map((oldA) => {
+                      const sourceId = oldA.registrationSourceId || oldA.cloudAthleteId;
+                      if (!sourceId) return oldA;
+                      const incoming = incomingBySourceId.get(sourceId);
+                      if (!incoming) return oldA;
+                      const nextSchool = String(incoming.school || "").trim();
+                      const nextClass = String(incoming.athleteClass || incoming.className || "").trim();
+                      if (
+                        (!nextSchool || nextSchool === (oldA.school || "")) &&
+                        (!nextClass || nextClass === (oldA.athleteClass || ""))
+                      ) {
+                        return oldA;
+                      }
+                      return {
+                        ...oldA,
+                        school: nextSchool || oldA.school || "",
+                        athleteClass: nextClass || oldA.athleteClass || "",
+                      };
+                    }),
                     ...action.payload.athletes
                       .filter(
                         (newA) =>
@@ -1306,11 +1459,13 @@ function tournamentReducer(state, action) {
                             (oldA) => oldA.registrationSourceId === newA.registrationSourceId,
                           ),
                       )
-                      .map((a) => ({
+                      .map((a) => {
+                        const profileId = a.profileId || a.personId || a.athleteId || a.sourceAthleteId || uuidv4();
+                        return {
                         id: uuidv4(),
-                        athleteId: a.athleteId || (action.payload.identityRegistryEnabled === true ? uuidv4() : null),
+                        athleteId: a.athleteId || profileId,
                         athleteCode: a.athleteCode || null,
-                        profileId: a.profileId || null,
+                        profileId,
                         clubId: a.clubId || findKnownClubId(state.tournaments, a.club) || (() => {
                           if (action.payload.identityRegistryEnabled !== true || !a.club) return null;
                           const clubKey = normalizeCategoryImportKey(a.club);
@@ -1326,13 +1481,16 @@ function tournamentReducer(state, action) {
                         birthDate: a.birthDate || null,
                         birthYear: a.birthYear || null,
                         club: a.club,
+                        school: String(a.school || "").trim(),
+                        athleteClass: String(a.athleteClass || a.className || "").trim(),
                         country: a.country || "VN",
                         weight: a.weight || null,
                         isTeam: a.isTeam || false,
                         teamCode: String(a.teamCode || "").trim(),
                         seed: a.seed || null,
                         flagUrl: null,
-                      })),
+                      };
+                      }),
                   ],
                 }
               : c,
@@ -1350,6 +1508,7 @@ function tournamentReducer(state, action) {
         );
       }
       break;
+    }
 
     case ACTIONS.RESTORE_ATHLETES_FROM_BRACKET:
       newState = {
@@ -1520,25 +1679,50 @@ function tournamentReducer(state, action) {
           // not let that older source overwrite the correction on each poll.
           const existingResult = t.categoryResults?.[category.id];
           if (existingResult?._adminOverrideAt) return t;
+          const incomingResult = normalizeResultClubReferences(
+            {
+              first: medals.gold?.name || "",
+              club1: medals.gold?.club || "",
+              second: medals.silver?.name || "",
+              club2: medals.silver?.club || "",
+              third1: medals.bronze1?.name || "",
+              club3a: medals.bronze1?.club || "",
+              third2: medals.bronze2?.name || "",
+              club3b: medals.bronze2?.club || "",
+              awardTeams: {
+                first: medals.gold || null,
+                second: medals.silver || null,
+                third1: medals.bronze1 || null,
+                third2: medals.bronze2 || null,
+              },
+            },
+            getCanonicalTournamentClubs(t),
+            t.clubNameAliases || {},
+          );
+          // A repeated Secretary sync must not revoke a BTC publication. Only
+          // require confirmation again when the published medal recipients
+          // actually change.
+          const medalFields = [
+            "first", "club1", "second", "club2",
+            "third1", "club3a", "third2", "club3b",
+          ];
+          const medalsUnchanged = Boolean(existingResult?.confirmedAt) &&
+            medalFields.every((field) =>
+              (existingResult[field] || "") === (incomingResult[field] || ""),
+            );
           return {
             ...t,
             categoryResults: {
               ...(t.categoryResults || {}),
               [category.id]: {
-                first: medals.gold?.name || "",
-                club1: medals.gold?.club || "",
-                second: medals.silver?.name || "",
-                club2: medals.silver?.club || "",
-                third1: medals.bronze1?.name || "",
-                club3a: medals.bronze1?.club || "",
-                third2: medals.bronze2?.name || "",
-                club3b: medals.bronze2?.club || "",
-                awardTeams: {
-                  first: medals.gold || null,
-                  second: medals.silver || null,
-                  third1: medals.bronze1 || null,
-                  third2: medals.bronze2 || null,
-                },
+                ...incomingResult,
+                ...(medalsUnchanged
+                  ? {
+                      confirmedAt: existingResult.confirmedAt,
+                      confirmedBy: existingResult.confirmedBy,
+                      resultUpdatedAt: existingResult.resultUpdatedAt,
+                    }
+                  : {}),
                 _lanSyncedAt: syncedAt || new Date().toISOString(),
                 resultReceivedAt: syncedAt || new Date().toISOString(),
               },

@@ -51,6 +51,13 @@ import {
 import { HelpTip } from "./onboarding/ContextualHelp";
 import GuidedTourOverlay from "./onboarding/GuidedTourOverlay";
 import { HelpCenterModal, WelcomeOnboardingModal } from "./onboarding/SmartScheduleOnboardingModals";
+import ResearchLogsModal from "./onboarding/ResearchLogsModal";
+import ResearchBenchmarkModal from "./onboarding/ResearchBenchmarkModal";
+import {
+  appendResearchLog,
+  buildResearchLogEntry,
+  formatResearchLogFilename,
+} from "../services/researchLogService";
 
 const WIZARD_STEPS = [
   { num: 1, label: "1. Dữ liệu" },
@@ -71,6 +78,8 @@ function createEmptyMatRules(matCount) {
 export default function SmartScheduleProModal({
   isOpen,
   onClose,
+  tournamentId,
+  tournamentName,
   categories,
   existingSchedule,
   tournamentDays,
@@ -106,8 +115,10 @@ export default function SmartScheduleProModal({
 
   const [karateOrderMode, setKarateOrderMode] = useState("kata_then_kumite");
   const [kataMode, setKataMode] = useState("per_mat_kata_first");
-  const [intraAgeMode, setIntraAgeMode] = useState("preferred");
+  const [intraAgeMode, setIntraAgeMode] = useState("required");
   const [absoluteLast, setAbsoluteLast] = useState("preferred");
+  const [competitionLevelOrder, setCompetitionLevelOrder] = useState("advanced_before_grassroots");
+  const [dayAllocationMode, setDayAllocationMode] = useState("balanced");
   const [strictTargetEndTime, setStrictTargetEndTime] = useState(false);
   const [targetEndTime, setTargetEndTime] = useState(sessionConfig?.targetEndTime || sessionConfig?.afternoonEnd || "16:00");
   const [maximumEndTime, setMaximumEndTime] = useState(sessionConfig?.maximumEndTime || sessionConfig?.afternoonEnd || "18:00");
@@ -148,6 +159,9 @@ export default function SmartScheduleProModal({
   const [activeTourType, setActiveTourType] = useState(null); // "quick" | "wizard" | "result" | null
   const [tourStepIndex, setTourStepIndex] = useState(0);
   const [showStepGuide, setShowStepGuide] = useState(false);
+  const [showResearchLogs, setShowResearchLogs] = useState(false);
+  const [showResearchBenchmark, setShowResearchBenchmark] = useState(false);
+  const [latestResearchLog, setLatestResearchLog] = useState(null);
 
   const syncLicenseState = () => {
     setLicense(getCurrentLicense());
@@ -165,22 +179,79 @@ export default function SmartScheduleProModal({
   }, [matCount]);
 
   const prevIsOpenRef = useRef(false);
+  const isHydratedRef = useRef(false);
+  const configStorageKey = `ksport_smart_schedule_config_${tournamentId || "default"}`;
 
   useEffect(() => {
     const justOpened = isOpen && !prevIsOpenRef.current;
     prevIsOpenRef.current = isOpen;
-    if (!isOpen) return;
+    if (!isOpen) {
+      isHydratedRef.current = false;
+      return;
+    }
     if (justOpened) {
+      isHydratedRef.current = false;
       syncLicenseState();
       setSolveError("");
-      setLocalCustomEvents(Array.isArray(customEvents) ? customEvents : []);
-      if (matchDurations) setLocalDurations(matchDurations);
-      setLocalSessionConfig({
-        morningStart: sessionConfig?.morningStart || "08:00",
-        morningEnd: sessionConfig?.morningEnd || "11:30",
-        afternoonStart: sessionConfig?.afternoonStart || "13:30",
-        afternoonEnd: sessionConfig?.afternoonEnd || "17:30",
-      });
+
+      let restored = false;
+      try {
+        const raw = localStorage.getItem(configStorageKey);
+        if (raw) {
+          const saved = JSON.parse(raw);
+          if (saved && typeof saved === "object") {
+            if (saved.mode) setMode(saved.mode);
+            if (Number.isInteger(saved.wizardStep)) setWizardStep(saved.wizardStep);
+            if (saved.scope) setScope(saved.scope);
+            if (saved.localSessionConfig) setLocalSessionConfig(saved.localSessionConfig);
+            if (saved.daySessionConfigs) setDaySessionConfigs(saved.daySessionConfigs);
+            if (Array.isArray(saved.localCustomEvents)) setLocalCustomEvents(saved.localCustomEvents);
+            if (saved.localDurations) setLocalDurations(saved.localDurations);
+            if (saved.categoryDurationOverrides) setCategoryDurationOverrides(saved.categoryDurationOverrides);
+            if (saved.categoryDaySessionRules) setCategoryDaySessionRules(saved.categoryDaySessionRules);
+            if (saved.karateOrderMode) setKarateOrderMode(saved.karateOrderMode);
+            if (saved.kataMode) setKataMode(saved.kataMode);
+            if (saved.intraAgeMode) setIntraAgeMode(saved.intraAgeMode);
+            if (saved.absoluteLast) setAbsoluteLast(saved.absoluteLast);
+            if (saved.competitionLevelOrder) setCompetitionLevelOrder(saved.competitionLevelOrder);
+            if (saved.dayAllocationMode) setDayAllocationMode(saved.dayAllocationMode);
+            if (typeof saved.strictTargetEndTime === "boolean") setStrictTargetEndTime(saved.strictTargetEndTime);
+            if (saved.targetEndTime) setTargetEndTime(saved.targetEndTime);
+            if (saved.maximumEndTime) setMaximumEndTime(saved.maximumEndTime);
+            if (saved.minRestMinutes != null) setMinRestMinutes(Number(saved.minRestMinutes));
+            if (saved.transitionMinutes != null) setTransitionMinutes(Number(saved.transitionMinutes));
+            if (saved.maxTimeSeconds != null) setMaxTimeSeconds(Number(saved.maxTimeSeconds));
+            if (typeof saved.keepPinned === "boolean") setKeepPinned(saved.keepPinned);
+            if (saved.perMatRules) {
+              const nextRules = createEmptyMatRules(matCount);
+              for (let m = 1; m <= matCount; m += 1) {
+                if (saved.perMatRules[m]) nextRules[m] = saved.perMatRules[m];
+              }
+              setPerMatRules(nextRules);
+            }
+            if (saved.matOperatingWindows) setMatOperatingWindows(saved.matOperatingWindows);
+            if (Array.isArray(saved.selectedStrategies) && saved.selectedStrategies.length > 0) {
+              setSelectedStrategies(saved.selectedStrategies);
+            }
+            restored = true;
+          }
+        }
+      } catch {
+        // Ignore corrupt draft and fall back to props
+      }
+
+      if (!restored) {
+        setLocalCustomEvents(Array.isArray(customEvents) ? customEvents : []);
+        if (matchDurations) setLocalDurations(matchDurations);
+        setLocalSessionConfig({
+          morningStart: sessionConfig?.morningStart || "08:00",
+          morningEnd: sessionConfig?.morningEnd || "11:30",
+          afternoonStart: sessionConfig?.afternoonStart || "13:30",
+          afternoonEnd: sessionConfig?.afternoonEnd || "17:30",
+        });
+      }
+
+      isHydratedRef.current = true;
       const st = loadOnboardingState();
       setOnboarding(st);
       if (!st.dontShowWelcome && !st.completedTours?.quick && !st.completedTours?.wizard) {
@@ -193,7 +264,74 @@ export default function SmartScheduleProModal({
       window.removeEventListener("licenseChanged", onLicChange);
       if (abortRef.current) abortRef.current.abort();
     };
-  }, [isOpen, customEvents, matchDurations, sessionConfig]);
+  }, [isOpen, configStorageKey, customEvents, matchDurations, sessionConfig, matCount]);
+
+  // Auto-save wizard/quick config per tournament whenever settings change
+  useEffect(() => {
+    if (!isOpen || !isHydratedRef.current) return;
+    try {
+      localStorage.setItem(
+        configStorageKey,
+        JSON.stringify({
+          mode,
+          wizardStep,
+          scope,
+          localSessionConfig,
+          daySessionConfigs,
+          localCustomEvents,
+          localDurations,
+          categoryDurationOverrides,
+          categoryDaySessionRules,
+          karateOrderMode,
+          kataMode,
+          intraAgeMode,
+          absoluteLast,
+          competitionLevelOrder,
+          dayAllocationMode,
+          strictTargetEndTime,
+          targetEndTime,
+          maximumEndTime,
+          minRestMinutes,
+          transitionMinutes,
+          maxTimeSeconds,
+          keepPinned,
+          perMatRules,
+          matOperatingWindows,
+          selectedStrategies,
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [
+    isOpen,
+    configStorageKey,
+    mode,
+    wizardStep,
+    scope,
+    localSessionConfig,
+    daySessionConfigs,
+    localCustomEvents,
+    localDurations,
+    categoryDurationOverrides,
+    categoryDaySessionRules,
+    karateOrderMode,
+    kataMode,
+    intraAgeMode,
+    absoluteLast,
+    competitionLevelOrder,
+    dayAllocationMode,
+    strictTargetEndTime,
+    targetEndTime,
+    maximumEndTime,
+    minRestMinutes,
+    transitionMinutes,
+    maxTimeSeconds,
+    keepPinned,
+    perMatRules,
+    matOperatingWindows,
+    selectedStrategies,
+  ]);
 
   // Auto-poll payment order status every 4s while QR is visible
   useEffect(() => {
@@ -368,23 +506,33 @@ export default function SmartScheduleProModal({
 
   const handleSaveDraft = () => {
     try {
-      const fp = computeTournamentFingerprint({ categories, customEvents: localCustomEvents, matCount, sessionConfig: localSessionConfig });
       localStorage.setItem(
-        `ksport_smart_wizard_draft_${fp}`,
+        configStorageKey,
         JSON.stringify({
+          mode,
           wizardStep,
+          scope,
           localSessionConfig,
           daySessionConfigs,
-          targetEndTime,
-          maximumEndTime,
-          strictTargetEndTime,
-          minRestMinutes,
-          transitionMinutes,
-          kataMode,
+          localCustomEvents,
+          localDurations,
+          categoryDurationOverrides,
+          categoryDaySessionRules,
           karateOrderMode,
+          kataMode,
           intraAgeMode,
           absoluteLast,
+          competitionLevelOrder,
+          dayAllocationMode,
+          strictTargetEndTime,
+          targetEndTime,
+          maximumEndTime,
+          minRestMinutes,
+          transitionMinutes,
+          maxTimeSeconds,
+          keepPinned,
           perMatRules,
+          matOperatingWindows,
           selectedStrategies,
         })
       );
@@ -434,6 +582,12 @@ export default function SmartScheduleProModal({
     setSolveResult(null);
     setSolveFingerprint(currentFp);
 
+    const startedAt = new Date().toISOString();
+    const runId = `RUN_${Date.now().toString(36).toUpperCase()}`;
+    let logOutcome = "error";
+    let logErrorMessage = null;
+    let logSolveResponse = null;
+
     try {
       const res = await solveSmartSchedule({
         categories,
@@ -454,6 +608,8 @@ export default function SmartScheduleProModal({
         kataMode,
         intraAgeMode,
         absoluteLast,
+        competitionLevelOrder,
+        dayAllocationMode,
         strictTargetEndTime,
         perMatRules,
         matOperatingWindows,
@@ -465,9 +621,11 @@ export default function SmartScheduleProModal({
         signal: controller.signal,
       });
 
+      logSolveResponse = res;
       setSolveResult(res);
       const distinct = filterMeaningfulPlans(res?.plans || []);
       if (distinct.length > 0) {
+        logOutcome = "success";
         setSelectedPlanId(distinct[0].id);
         if (mode === "wizard") setWizardStep(7);
         const st = loadOnboardingState();
@@ -483,16 +641,61 @@ export default function SmartScheduleProModal({
         }
       }
       if (!res?.success || distinct.length === 0) {
-        setSolveError(res?.message || "Không tìm được lịch hợp lệ với các ràng buộc hiện tại (không có phương án trả về).");
+        logOutcome = res?.solverStatus === "UNKNOWN" ? "timeout" : "infeasible_or_empty";
+        logErrorMessage = res?.message || "Không tìm được lịch hợp lệ với các ràng buộc hiện tại (không có phương án trả về).";
+        setSolveError(logErrorMessage);
       }
       if (res?.locked) setShowUpgradeBox(true);
     } catch (err) {
       if (err.name === "AbortError") {
+        logOutcome = "cancelled";
+        logErrorMessage = "Người dùng hủy hoặc gián đoạn kết nối.";
         if (abortRef.current) setSolveError("Quá trình xếp lịch đã bị hủy hoặc gián đoạn kết nối.");
         return;
       }
-      setSolveError(err.message || "Không thể kết nối máy chủ xếp lịch K-SPORT.");
+      logOutcome = String(err.message || "").includes("504") ? "timeout" : "error";
+      logErrorMessage = err.message || "Không thể kết nối máy chủ xếp lịch K-SPORT.";
+      setSolveError(logErrorMessage);
     } finally {
+      const finishedAt = new Date().toISOString();
+      const entry = buildResearchLogEntry({
+        runId,
+        outcome: logOutcome,
+        errorMessage: logErrorMessage,
+        startedAt,
+        finishedAt,
+        tournamentId: tournamentId || currentFp.slice(0, 12),
+        tournamentName: tournamentName || "Giải đấu K-SPORT",
+        categories,
+        existingSchedule,
+        tournamentDays: targetDays,
+        matCount,
+        sessionConfig: effectiveSession,
+        daySessionConfigs,
+        matOperatingWindows,
+        customEvents: localCustomEvents,
+        scheduleConfig,
+        durations: localDurations,
+        categoryDurationOverrides,
+        categoryDaySessionRules,
+        minRestMinutes,
+        transitionMinutes,
+        karateOrderMode,
+        kataMode,
+        intraAgeMode,
+        absoluteLast,
+        strictTargetEndTime,
+        perMatRules,
+        selectedStrategies,
+        maxTimeSeconds,
+        keepPinned,
+        skipEmptyCategories,
+        analysis,
+        datasetFingerprint: currentFp,
+        solveResponse: logSolveResponse,
+      });
+      appendResearchLog(entry);
+      setLatestResearchLog(entry);
       setSolving(false);
       abortRef.current = null;
     }
@@ -565,7 +768,18 @@ export default function SmartScheduleProModal({
     const merged = scope === "day" && selectedDate
       ? { ...existingSchedule, ...selectedPlan.schedule }
       : selectedPlan.schedule;
-    onApplySchedule(merged, selectedPlan, solveResult);
+    // The page performs a second, independent local validation before saving.
+    // Pass the exact wizard choices so mandatory rules cannot be downgraded
+    // after the server has produced a plan.
+    if (onApplySchedule(merged, selectedPlan, solveResult, {
+      kataMode,
+      competitionLevelOrder,
+      intraAgeMode,
+      perMatRules,
+      scheduleConfig,
+      tournamentDays: targetDays,
+      matCount,
+    }) === false) return;
     onClose();
   };
 
@@ -627,7 +841,13 @@ export default function SmartScheduleProModal({
               {proUnlocked ? "✅ Đã mở khóa" : hasBaseLicense ? "🔒 Bản dùng thử so sánh (+100K để áp dụng)" : "⚠️ Chưa có License"}
             </span>
           </div>
-          <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+          <div style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }}>
+            <button type="button" className="btn btn-secondary btn-sm" style={{ fontSize: "11.5px", fontWeight: 700 }} onClick={() => setShowResearchBenchmark(true)}>
+              🔬 Research Benchmark
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" style={{ fontSize: "11.5px", fontWeight: 700 }} onClick={() => setShowResearchLogs(true)}>
+              📊 Nhật ký tối ưu
+            </button>
             <button type="button" className="btn btn-secondary btn-sm" style={{ fontSize: "11.5px", fontWeight: 700 }} onClick={() => setShowHelpCenter(true)}>
               📖 Hướng dẫn sử dụng
             </button>
@@ -864,6 +1084,10 @@ export default function SmartScheduleProModal({
                 setIntraAgeMode={setIntraAgeMode}
                 absoluteLast={absoluteLast}
                 setAbsoluteLast={setAbsoluteLast}
+                competitionLevelOrder={competitionLevelOrder}
+                setCompetitionLevelOrder={setCompetitionLevelOrder}
+                dayAllocationMode={dayAllocationMode}
+                setDayAllocationMode={setDayAllocationMode}
                 keepPinned={keepPinned}
                 setKeepPinned={setKeepPinned}
                 tournamentDays={targetDays}
@@ -943,6 +1167,27 @@ export default function SmartScheduleProModal({
               minRestMinutes={minRestMinutes}
               tournamentDays={targetDays}
               customEvents={localCustomEvents}
+              onExportResearchLog={
+                latestResearchLog
+                  ? () => {
+                      const fname = formatResearchLogFilename({
+                        tournamentId: latestResearchLog.tournament?.tournamentId,
+                        startedAt: latestResearchLog.timestamps?.startedAt,
+                        runId: latestResearchLog.runId,
+                      });
+                      const blob = new Blob([JSON.stringify(latestResearchLog, null, 2)], { type: "application/json" });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = fname;
+                      document.body.appendChild(a);
+                      a.click();
+                      document.body.removeChild(a);
+                      URL.revokeObjectURL(url);
+                      toast.success(`Đã xuất Research Log: ${fname}`);
+                    }
+                  : null
+              }
             />
           </div>
         )}
@@ -1050,6 +1295,48 @@ export default function SmartScheduleProModal({
           setOnboarding(resetOnboardingState());
           toast.info("Đã đặt lại trạng thái hướng dẫn.");
         }}
+      />
+
+      <ResearchLogsModal
+        isOpen={showResearchLogs}
+        onClose={() => setShowResearchLogs(false)}
+        currentTournamentId={tournamentId || ""}
+      />
+
+      <ResearchBenchmarkModal
+        isOpen={showResearchBenchmark}
+        onClose={() => setShowResearchBenchmark(false)}
+        tournamentId={tournamentId}
+        tournamentName={tournamentName}
+        categories={categories}
+        existingSchedule={existingSchedule}
+        tournamentDays={targetDays}
+        matCount={matCount}
+        sessionConfig={{ ...localSessionConfig, targetEndTime, maximumEndTime, afternoonEnd: maximumEndTime }}
+        daySessionConfigs={daySessionConfigs}
+        matOperatingWindows={matOperatingWindows}
+        customEvents={localCustomEvents}
+        scheduleConfig={scheduleConfig}
+        durations={localDurations}
+        categoryDurationOverrides={categoryDurationOverrides}
+        categoryDaySessionRules={categoryDaySessionRules}
+        minRestMinutes={minRestMinutes}
+        transitionMinutes={transitionMinutes}
+        karateOrderMode={karateOrderMode}
+        kataMode={kataMode}
+        intraAgeMode={intraAgeMode}
+        absoluteLast={absoluteLast}
+        strictTargetEndTime={strictTargetEndTime}
+        perMatRules={perMatRules}
+        keepPinned={keepPinned}
+        skipEmptyCategories={skipEmptyCategories}
+        analysis={analysis}
+        datasetFingerprint={computeTournamentFingerprint({
+          categories,
+          customEvents: localCustomEvents,
+          matCount,
+          sessionConfig: { ...localSessionConfig, targetEndTime, maximumEndTime, afternoonEnd: maximumEndTime },
+        })}
       />
 
       <GuidedTourOverlay

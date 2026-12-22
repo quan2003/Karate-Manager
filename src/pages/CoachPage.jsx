@@ -64,6 +64,8 @@ function CoachPage() {
     name: "",
     birthDate: "",
     gender: "male",
+    school: "",
+    athleteClass: "",
     eventId: "",
     weight: "",
     isTeam: false,
@@ -73,6 +75,7 @@ function CoachPage() {
   const getTournamentEvent = (eventId) =>
     tournamentData?.events?.find((event) => event.id === eventId) || null;
   const selectedEventIsTeam = isTeamCategory(getTournamentEvent(formData.eventId));
+  const isSchoolTournament = Boolean(tournamentData?.isSchoolTournament);
   const [lastSubmitted, setLastSubmitted] = useState(null);
   const [formErrors, setFormErrors] = useState([]);
   const [ageWarning, setAgeWarning] = useState("");
@@ -170,6 +173,8 @@ function CoachPage() {
       name: "",
       birthDate: "",
       gender: "male",
+      school: "",
+      athleteClass: "",
       eventId: "",
       weight: "",
       isTeam: false,
@@ -194,6 +199,8 @@ function CoachPage() {
       name: athlete.name,
       birthDate: athlete.birthDate || "",
       gender: athlete.gender || "male",
+      school: athlete.school || "",
+      athleteClass: athlete.athleteClass || athlete.className || "",
       eventId: athlete.eventId,
       weight: athlete.weight || "",
       isTeam: isTeamCategory(getTournamentEvent(athlete.eventId))
@@ -276,6 +283,7 @@ function CoachPage() {
     const bytes = buildSharedAthleteTemplateWorkbook({
       events: tournamentData.events || [],
       clubName,
+      isSchoolTournament,
     });
     const fileName = `mau_nhap_vdv_${tournamentData.tournamentName || "hlv"}.xlsx`;
 
@@ -321,7 +329,7 @@ function CoachPage() {
         const row = rows[i];
         if (!row || !row[0]) continue;
 
-        let nameCol=0, genderCol=1, birthCol=2, clubCol=3, eventCol=4, weightCol=5, teamCol=6, teamCodeCol=7, seedCol=8;
+        let nameCol=0, genderCol=1, birthCol=2, clubCol=3, eventCol=4, weightCol=5, teamCol=6, teamCodeCol=7, seedCol=8, schoolCol=-1, classCol=-1;
 
         if (startRow === 1 && rows[0]) {
           const norm = v => String(v||'').toLowerCase().normalize('NFD')
@@ -337,6 +345,8 @@ function CoachPage() {
           const t=fc(['dong doi','team']);         if(t>=0) teamCol=t;
           const tc=fc(['ma doi','team code','teamcode']); if(tc>=0) teamCodeCol=tc;
           const s=fc(['hat giong','seed']);        if(s>=0) seedCol=s;
+          const sc=fc(['truong','school']);        if(sc>=0) schoolCol=sc;
+          const cl=fc(['lop','class']);            if(cl>=0) classCol=cl;
         } else {
           const isNum = typeof row[0]==='number' || (!isNaN(row[0]) && String(row[0]).trim()!=='');
           if (isNum && row[1]) { nameCol=1;birthCol=2;genderCol=3;clubCol=4;eventCol=5;weightCol=6;seedCol=7;teamCol=8;teamCodeCol=9; }
@@ -375,6 +385,8 @@ function CoachPage() {
         }
 
         const club = String(row[clubCol]||clubName||'').trim();
+        const school = schoolCol>=0 ? String(row[schoolCol]||'').trim() : '';
+        const athleteClass = classCol>=0 ? String(row[classCol]||'').trim() : '';
         const eventName = String(row[eventCol]||'').trim();
         const weight = row[weightCol] ? parseFloat(row[weightCol]) : null;
         const teamRaw = String(row[teamCol]||'').trim().toLowerCase();
@@ -415,7 +427,7 @@ function CoachPage() {
           importErrors.push('⚠️ Dòng '+(i+1)+' ('+name+'): Thiếu Mã đội cho nội dung đồng đội "'+evName+'"');
 
         const result = await addAthlete({
-          name, birthDate, birthYear, gender, club,
+          name, birthDate, birthYear, gender, club, school, athleteClass,
           eventId: matchedEvent.id, eventName: matchedEvent.name,
           weight: weight && !isNaN(weight) ? weight : undefined,
           isTeam,
@@ -521,6 +533,8 @@ function CoachPage() {
       birthYear,
       gender: formData.gender,
       club: clubName.trim(),
+      school: formData.school.trim(),
+      athleteClass: formData.athleteClass.trim(),
       eventId: formData.eventId,
       eventName: event?.name || "",
       weight: formData.weight ? parseFloat(formData.weight) : undefined,
@@ -1036,6 +1050,33 @@ function CoachPage() {
                   </div>
                 </div>
 
+                {(isSchoolTournament || Boolean(formData.school || formData.athleteClass)) && (
+                  <div className="form-row">
+                    <div className="form-group">
+                      <label>Trường</label>
+                      <input
+                        type="text"
+                        value={formData.school}
+                        onChange={(e) =>
+                          setFormData({ ...formData, school: e.target.value })
+                        }
+                        placeholder="VD: THPT Hai Bà Trưng"
+                      />
+                    </div>
+                    <div className="form-group">
+                      <label>Lớp</label>
+                      <input
+                        type="text"
+                        value={formData.athleteClass}
+                        onChange={(e) =>
+                          setFormData({ ...formData, athleteClass: e.target.value })
+                        }
+                        placeholder="VD: 10A1"
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <div className="form-row">
                   <div className="form-group">
                     <label>Ngày sinh</label>
@@ -1196,6 +1237,8 @@ function CoachPage() {
                     <th>Họ tên</th>
                     <th>Ngày sinh</th>
                     <th>Giới tính</th>
+                    {isSchoolTournament && <th>Trường</th>}
+                    {isSchoolTournament && <th>Lớp</th>}
                     <th>Nội dung</th>
                     <th>Cân nặng</th>
                     <th>Hạt giống</th>
@@ -1207,7 +1250,9 @@ function CoachPage() {
                 <tbody>
                   {coachAthletes.filter(a => 
                     (a.name || "").toLowerCase().includes(searchTerm.toLowerCase()) || 
-                    (a.eventName || "").toLowerCase().includes(searchTerm.toLowerCase())
+                    (a.eventName || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
+                    (a.school || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
+                    (a.athleteClass || a.className || "").toLowerCase().includes(searchTerm.toLowerCase())
                   ).map((athlete, index) => (
                     <tr key={athlete.id}>
                       <td>{index + 1}</td>
@@ -1221,6 +1266,8 @@ function CoachPage() {
                           : athlete.birthYear || "-"}
                       </td>
                       <td className="text-center">{athlete.gender === "male" ? "Nam" : (athlete.gender === "female" ? "Nữ" : "—")}</td>
+                      {isSchoolTournament && <td>{athlete.school || "-"}</td>}
+                      {isSchoolTournament && <td>{athlete.athleteClass || athlete.className || "-"}</td>}
                       <td>{athlete.eventName}</td>
                       <td>{athlete.weight || "-"}</td>
                       <td>{athlete.seed || "-"}</td>

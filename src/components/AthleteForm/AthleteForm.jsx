@@ -35,6 +35,7 @@ export default function AthleteForm({
   initialData = null,
   onCancel,
   category = null,
+  isSchoolTournament = false,
 }) {
   const isKumite = category?.type === "kumite";
   const isTeamEvent = isTeamCategory(category);
@@ -49,6 +50,8 @@ export default function AthleteForm({
     gender: getInitGender(),
     birthDate: initialData?.birthDate || "",
     club: initialData?.club || "",
+    school: initialData?.school || "",
+    athleteClass: initialData?.athleteClass || initialData?.className || "",
     country: initialData?.country || "VN",
     weight: initialData?.weight || "",
     isTeam: isTeamEvent ? initialData?.isTeam || false : false,
@@ -109,6 +112,8 @@ export default function AthleteForm({
     if (validate()) {
       onSubmit({
         ...formData,
+        school: formData.school.trim(),
+        athleteClass: formData.athleteClass.trim(),
         isTeam: isTeamEvent ? Boolean(formData.isTeam) : false,
         teamCode: isTeamEvent ? formData.teamCode.trim() : "",
         weight: formData.weight ? parseFloat(formData.weight) : null,
@@ -120,6 +125,8 @@ export default function AthleteForm({
           gender: category?.gender && ["male", "female"].includes(category.gender) ? category.gender : "male",
           birthDate: "",
           club: "",
+          school: "",
+          athleteClass: "",
           country: "VN",
           weight: "",
           isTeam: false,
@@ -199,6 +206,34 @@ export default function AthleteForm({
           />
         </div>
       </div>
+
+      {/* Row 2b: Trường + Lớp (chỉ hiện cho giải học sinh) */}
+      {(isSchoolTournament || Boolean(initialData?.school || initialData?.athleteClass || initialData?.className)) && (
+        <div className="form-row">
+          <div className="input-group">
+            <label className="input-label">Trường</label>
+            <input
+              type="text"
+              name="school"
+              className="input"
+              value={formData.school}
+              onChange={handleChange}
+              placeholder="VD: THPT Hai Bà Trưng"
+            />
+          </div>
+          <div className="input-group">
+            <label className="input-label">Lớp</label>
+            <input
+              type="text"
+              name="athleteClass"
+              className="input"
+              value={formData.athleteClass}
+              onChange={handleChange}
+              placeholder="VD: 10A1"
+            />
+          </div>
+        </div>
+      )}
 
       {/* Age error */}
       {(ageError || errors.birthDate) && (

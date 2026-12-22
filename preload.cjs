@@ -184,6 +184,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     // Export multiple brackets into one merged PDF
     printBracketMulti: (data) =>
       ipcRenderer.invoke("pdf:printBracketMulti", data),
+    // Export multiple bracket PDFs into a single chosen folder
+    printBracketBatch: (data) =>
+      ipcRenderer.invoke("pdf:printBracketBatch", data),
     // Render multiple independent HTML documents into separate PDF files.
     printHtmlBatch: (data) => ipcRenderer.invoke("pdf:printHtmlBatch", data),
     // Listen for progress updates during multi-page export

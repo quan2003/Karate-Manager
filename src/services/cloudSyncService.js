@@ -8,6 +8,12 @@ import { dbGetMachineId } from "./dbService.js";
 import { getComputedCategoryResults } from "../domain/bronzeIntegration.js";
 import { getCurrentLicense } from "./licenseService.js";
 import { getTierMultiplier, suggestTournamentTier } from "../utils/rankingTier.js";
+import { buildDelegationStatistics } from "../utils/delegationStatistics.js";
+import { calculateClubFeeSummary } from "../utils/feeCalculation.js";
+import {
+  normalizeClubComparisonKey,
+  normalizeResultClubReferences,
+} from "../utils/clubNameNormalization.js";
 
 // Danh sách các VPS Base URL (Ưu tiên Domain HTTPS proxy, sau đó tới Direct IP Port)
 export const KSPORT_CLOUD_API_URL = "https://api.k-sport.net";
@@ -39,6 +45,61 @@ export async function getCloudAuthHeaders() {
     "X-K-Sport-License": license.licenseKey,
     "X-K-Sport-Machine": machineId,
   };
+}
+
+export function mergeFeePaymentState(localPayments = {}, localUpdatedAt = {}, cloudPayments = {}, cloudUpdatedAt = {}) {
+  const payments = {};
+  const updatedAt = {};
+  const clubs = new Set([
+    ...Object.keys(localPayments || {}),
+    ...Object.keys(cloudPayments || {}),
+  ]);
+  clubs.forEach((club) => {
+    const localTime = Number(localUpdatedAt?.[club] || 0);
+    const cloudTime = Number(cloudUpdatedAt?.[club] || 0);
+    if (cloudTime > localTime) {
+      payments[club] = cloudPayments[club] === true;
+      updatedAt[club] = cloudTime;
+      return;
+    }
+    if (localTime > cloudTime) {
+      payments[club] = localPayments[club] === true;
+      updatedAt[club] = localTime;
+      return;
+    }
+    // Older records have no timestamp. Retain any already-paid mark so a
+    // first cloud pull cannot accidentally erase fees confirmed on Desktop.
+    payments[club] = localPayments[club] === true || cloudPayments[club] === true;
+    if (localTime || cloudTime) updatedAt[club] = Math.max(localTime, cloudTime);
+  });
+  return { payments, updatedAt };
+}
+
+export async function pullFeePaymentStateFromCloud(tournamentId) {
+  if (!tournamentId) return { payments: {}, updatedAt: {} };
+  try {
+    const headers = await getCloudAuthHeaders();
+    for (const serverUrl of VPS_SERVERS) {
+      const response = await fetch(`${serverUrl}/api/cloud-sync/tournament/${encodeURIComponent(tournamentId)}/fee-payments`, {
+        headers,
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!response.ok) continue;
+      const payload = await response.json();
+      return {
+        payments: payload?.feePayments && typeof payload.feePayments === "object" ? payload.feePayments : {},
+        updatedAt: payload?.feePaymentUpdatedAt && typeof payload.feePaymentUpdatedAt === "object" ? payload.feePaymentUpdatedAt : {},
+      };
+    }
+  } catch {
+    // Offline sync still works with the locally saved payment state.
+  }
+  return { payments: {}, updatedAt: {} };
+}
+
+export async function pullFeePaymentsFromCloud(tournamentId) {
+  const state = await pullFeePaymentStateFromCloud(tournamentId);
+  return state.payments;
 }
 
 export function getOrCreateCloudResultRelayId() {
@@ -245,7 +306,7 @@ export async function pushTournamentToCloud(
     }
 
     const backupData = backupResult.data;
-    const tournamentData =
+    let tournamentData =
       tournamentObj ||
       (backupData.data?.tournaments && backupData.data.tournaments[0]);
 
@@ -261,17 +322,74 @@ export async function pushTournamentToCloud(
       0
     );
     const totalCategories = (tournamentData.categories || []).length;
+    const cloudFeePaymentState = await pullFeePaymentStateFromCloud(tournamentData.id);
+    const effectiveFeePaymentState = mergeFeePaymentState(
+      tournamentData.feePayments,
+      tournamentData.feePaymentUpdatedAt,
+      cloudFeePaymentState.payments,
+      cloudFeePaymentState.updatedAt,
+    );
+    const effectiveFeePayments = effectiveFeePaymentState.payments;
+    tournamentData = {
+      ...tournamentData,
+      feePayments: effectiveFeePayments,
+      feePaymentUpdatedAt: effectiveFeePaymentState.updatedAt,
+    };
+    const delegationStatistics = buildDelegationStatistics(tournamentData);
+    const feeSettings = {
+      feeMode: "per_athlete",
+      individualFee: 300000,
+      teamFee: 500000,
+      enableSurcharge: false,
+      surchargeFee: 150000,
+      quantityTierMethod: "per_unit",
+      quantityTiers: [],
+      ...(tournamentData.feeSettings || {}),
+    };
+    const feeRows = calculateClubFeeSummary({
+      categories: tournamentData.categories || [],
+      clubs: delegationStatistics.rows.map((row) => row.club),
+      feeSettings,
+      tournament: tournamentData,
+    }).map((row) => ({
+      ...row,
+      isPaid: tournamentData.feePayments?.[row.club] === true,
+    }));
+    const feeTotals = feeRows.reduce(
+      (sum, row) => ({
+        individualAthleteCount: sum.individualAthleteCount + row.individualAthleteCount,
+        individualCount: sum.individualCount + row.individualCount,
+        teamEntries: sum.teamEntries + row.teamEntries,
+        extraEventsForSurcharge: sum.extraEventsForSurcharge + row.extraEventsForSurcharge,
+        individualFeeTotal: sum.individualFeeTotal + row.individualFeeTotal,
+        teamFeeTotal: sum.teamFeeTotal + row.teamFeeTotal,
+        surchargeTotal: sum.surchargeTotal + row.surchargeTotal,
+        totalFee: sum.totalFee + row.totalFee,
+      }),
+      { individualAthleteCount: 0, individualCount: 0, teamEntries: 0, extraEventsForSurcharge: 0, individualFeeTotal: 0, teamFeeTotal: 0, surchargeTotal: 0, totalFee: 0 },
+    );
 
     // Tính toán Bảng xếp hạng Toàn Đoàn & Danh sách VĐV đạt huy chương
     const clubMedals = {};
     const medalists = [];
     const categoryResults = tournamentData.categoryResults || {};
+    const clubNameAliases = tournamentData.clubNameAliases || {};
+    const canonicalClubs = Array.from(
+      new Set(
+        (tournamentData.categories || [])
+          .flatMap((category) => category.athletes || [])
+          .map((athlete) => String(athlete?.club || "").trim())
+          .filter(Boolean)
+      )
+    );
 
     (tournamentData.categories || []).forEach((category) => {
-      // Draft or amended results remain private until an Admin confirms them.
+      // The BTC medal table must mirror the Desktop's visible tally. That
+      // tally includes saved and bracket-computed results; confirmation is
+      // retained as publication metadata for public athlete/result pages.
       const confirmed = categoryResults[category.id];
-      if (!confirmed?.confirmedAt) return;
-      const results = getCategoryMedalResults(category, categoryResults);
+      const rawResults = getCategoryMedalResults(category, categoryResults);
+      const results = normalizeResultClubReferences(rawResults, canonicalClubs, clubNameAliases);
       const catName = category.name || category.eventName || "Hạng mục";
 
       const first = results.first || "";
@@ -283,8 +401,9 @@ export async function pushTournamentToCloud(
       const third2 = results.third2 || "";
       const club3b = results.club3b || results.third2Club || "";
       const resolveAthleteId = (name, club) => {
+        const clubKey = normalizeClubComparisonKey(club);
         const candidates = (category.athletes || []).filter(
-          (athlete) => athlete?.name === name && athlete?.club === club
+          (athlete) => athlete?.name === name && normalizeClubComparisonKey(athlete?.club) === clubKey
         );
         // Ambiguous names are deliberately not published as medalists. This
         // prevents a medal being assigned to the wrong athlete.
@@ -296,8 +415,8 @@ export async function pushTournamentToCloud(
       const winners = {
         categoryName: catName,
         categoryId: category.id,
-        confirmedAt: confirmed.confirmedAt,
-        confirmedBy: confirmed.confirmedBy || "ADMIN",
+        confirmedAt: confirmed?.confirmedAt || null,
+        confirmedBy: confirmed?.confirmedBy || null,
         gold: first || null,
         goldClub: club1 || null,
         goldAthleteId: resolveAthleteId(first, club1),
@@ -380,6 +499,10 @@ export async function pushTournamentToCloud(
           tournamentData.rankingTier || suggestTournamentTier(tournamentData.name)
         ),
         delegationRankings,
+        delegationStatistics,
+        feeStatistics: { settings: feeSettings, rows: feeRows, totals: feeTotals },
+        feePayments: effectiveFeePayments,
+        feePaymentUpdatedAt: effectiveFeePaymentState.updatedAt,
         medalists,
         totalClubs: Object.keys(clubMedals).length,
         machineId,

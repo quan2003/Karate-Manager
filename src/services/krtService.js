@@ -74,6 +74,7 @@ export function createKrtData(tournament, targetRole = 'coach') {
     startTime: tournament.startTime,
     endTime: tournament.endTime,
     timezone: tournament.timezone || 'Asia/Ho_Chi_Minh',
+    isSchoolTournament: Boolean(tournament.isSchoolTournament),
     appVersion: APP_VERSION,
     createdAt: new Date().toISOString(),
     // Flag điều hướng thông minh - chỉ định role nào sẽ mở file này

@@ -129,7 +129,7 @@ function toBase64(bytes) {
   return btoa(binary);
 }
 
-export function buildAthleteTemplateWorkbook({ events, clubName }) {
+export function buildAthleteTemplateWorkbook({ events, clubName, isSchoolTournament = false }) {
   const protectionHash = hashExcelPassword(TEMPLATE_PROTECTION_PASSWORD);
   const safeEvents = events || [];
   const currentYear = new Date().getFullYear();
@@ -138,29 +138,97 @@ export function buildAthleteTemplateWorkbook({ events, clubName }) {
     let minAge = 0;
     let maxAge = 99;
     const lowerName = (name || "").toLowerCase();
-    const strForAge = lowerName.replace(/(?:dưới|trên|duoi|tren|hạng\s*cân|hang\s*can)?\s*\d+\s*kg/ig, "");
-    
-    const rangeMatch = strForAge.match(/(\d+)\s*(?:tuổi\s*)?(?:đến|den|-\u2013|-)\s*(\d+)/i); 
-    const plusMatch1 = strForAge.match(/(\d+)\s*(?:tuổi\s*)?(?:trở\s*lên|tro\s*len)/i);
-    const plusMatch2 = strForAge.match(/(\d+)\+/i); 
-    const plusMatch3 = strForAge.match(/(?:trên|tren)\s*(\d+)/i); 
-    const underMatch = strForAge.match(/(?:dưới|duoi)\s*(\d+)/i); 
-    
-    if (rangeMatch) { minAge = parseInt(rangeMatch[1]); maxAge = parseInt(rangeMatch[2]); }
-    else if (plusMatch1) { minAge = parseInt(plusMatch1[1]); maxAge = 99; }
-    else if (plusMatch2) { minAge = parseInt(plusMatch2[1]); maxAge = 99; }
-    else if (plusMatch3) { minAge = parseInt(plusMatch3[1]) + 1; maxAge = 99; }
-    else if (underMatch) { minAge = 0; maxAge = Math.max(0, parseInt(underMatch[1]) - 1); }
-    
+    const strForAge = lowerName.replace(/(?:dưới|trên|duoi|tren|hạng\s*cân|hang\s*can)?\s*[+-]?\s*\d+(?:[.,]\d+)?\s*\+?\s*kg(?![a-zà-ỹ])/ig, "");
+
+    // 1. Birth year patterns (4-digit years 1900-2099)
+    const yearRangeMatch = strForAge.match(/\b(19\d{2}|20\d{2})\b\s*(?:đến|den|tới|toi|-|\u2013|\u2014)\s*\b(19\d{2}|20\d{2})\b/i);
+    const yearBeforeInclusiveMatch = strForAge.match(/\b(19\d{2}|20\d{2})\b\s*(?:trở\s*về\s*trước|tro\s*ve\s*truoc|trở\s*lại|tro\s*lai|trở\s*xuống|tro\s*xuong)/i);
+    const yearBeforeStrictMatch = strForAge.match(/(?:trước\s*năm|truoc\s*nam|trước|truoc|<)\s*\b(19\d{2}|20\d{2})\b/i);
+    const yearAfterInclusiveMatch = strForAge.match(/\b(19\d{2}|20\d{2})\b\s*(?:trở\s*về\s*sau|tro\s*ve\s*sau|trở\s*lên|tro\s*len|trở\s*đi|tro\s*di)/i);
+    const yearAfterStrictMatch = strForAge.match(/(?:sau\s*năm|sau\s*nam|sau|>)\s*\b(19\d{2}|20\d{2})\b/i);
+    const explicitSingleYearMatch = strForAge.match(/(?:sinh\s*năm|năm\s*sinh|sn)\s*\b(19\d{2}|20\d{2})\b/i);
+    const standaloneYearMatch = strForAge.match(/\b(19\d{2}|20\d{2})\b/);
+
+    if (yearRangeMatch) {
+      const y1 = parseInt(yearRangeMatch[1], 10);
+      const y2 = parseInt(yearRangeMatch[2], 10);
+      const minYear = Math.min(y1, y2);
+      const maxYear = Math.max(y1, y2);
+      minAge = Math.max(0, currentYear - maxYear);
+      maxAge = Math.max(minAge, currentYear - minYear);
+      return { minAge, maxAge };
+    }
+    if (yearBeforeInclusiveMatch) {
+      const y = parseInt(yearBeforeInclusiveMatch[1], 10);
+      return { minAge: Math.max(0, currentYear - y), maxAge: 99 };
+    }
+    if (yearBeforeStrictMatch) {
+      const y = parseInt(yearBeforeStrictMatch[1], 10);
+      return { minAge: Math.max(0, currentYear - (y - 1)), maxAge: 99 };
+    }
+    if (yearAfterInclusiveMatch) {
+      const y = parseInt(yearAfterInclusiveMatch[1], 10);
+      return { minAge: 0, maxAge: Math.max(0, currentYear - y) };
+    }
+    if (yearAfterStrictMatch) {
+      const y = parseInt(yearAfterStrictMatch[1], 10);
+      return { minAge: 0, maxAge: Math.max(0, currentYear - (y + 1)) };
+    }
+    if (explicitSingleYearMatch || standaloneYearMatch) {
+      const y = parseInt((explicitSingleYearMatch || standaloneYearMatch)[1], 10);
+      if (y <= currentYear - 3 && y >= currentYear - 80) {
+        const age = currentYear - y;
+        return { minAge: age, maxAge: age };
+      }
+    }
+
+    // 2. Age-based patterns (1-2 digit numbers)
+    const rangeMatch = strForAge.match(/(\d{1,2})\s*(?:tuổi\s*)?(?:đến|den|-\u2013|\u2014|-)\s*(\d{1,2})/i);
+    const plusMatch1 = strForAge.match(/(\d{1,2})\s*(?:tuổi\s*)?(?:trở\s*lên|tro\s*len)/i);
+    const plusMatch2 = strForAge.match(/(\d{1,2})\+/i);
+    const plusMatch3 = strForAge.match(/(?:trên|tren)\s*(\d{1,2})/i);
+    const underMatch = strForAge.match(/(?:dưới|duoi)\s*(\d{1,2})/i);
+    const uMatch = strForAge.match(/\bu(\d{1,2})\b/i);
+    const singleAgeMatch = strForAge.match(/(\d{1,2})\s*tuổi/i);
+
+    if (rangeMatch) { minAge = parseInt(rangeMatch[1], 10); maxAge = parseInt(rangeMatch[2], 10); }
+    else if (plusMatch1) { minAge = parseInt(plusMatch1[1], 10); maxAge = 99; }
+    else if (plusMatch2) { minAge = parseInt(plusMatch2[1], 10); maxAge = 99; }
+    else if (plusMatch3) { minAge = parseInt(plusMatch3[1], 10) + 1; maxAge = 99; }
+    else if (underMatch) { minAge = 0; maxAge = Math.max(0, parseInt(underMatch[1], 10) - 1); }
+    else if (uMatch) { minAge = 0; maxAge = Math.max(0, parseInt(uMatch[1], 10) - 1); }
+    else if (singleAgeMatch) { const a = parseInt(singleAgeMatch[1], 10); minAge = a; maxAge = a; }
+    else {
+      // 3. Named age groups fallback
+      const normalized = strForAge
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d");
+      if (/\bnhi\s*dong\b/.test(normalized)) { minAge = 6; maxAge = 8; }
+      else if (/\bthieu\s*nhi\b/.test(normalized)) { minAge = 9; maxAge = 11; }
+      else if (/\b(thieu\s*nien|cadet)\b/.test(normalized)) { minAge = 12; maxAge = 14; }
+      else if (/\b(tre|junior)\b/.test(normalized)) { minAge = 15; maxAge = 17; }
+      else if (/\b(thanh\s*nien|senior|open|tuyen)\b/.test(normalized) || normalized.includes("vo dich tuyet doi")) {
+        minAge = 18; maxAge = 99;
+      }
+    }
+
     return { minAge, maxAge };
   }
 
   function getEventAgeRange(event) {
-    const parsed = parseEventAgeRange(`${event?.ageGroup || ""} ${event?.name || ""}`);
     const hasExplicitMin = event?.minAge !== undefined && event?.minAge !== null && event?.minAge !== "";
     const hasExplicitMax = event?.maxAge !== undefined && event?.maxAge !== null && event?.maxAge !== "";
     const explicitMin = Number(event?.minAge);
     const explicitMax = Number(event?.maxAge);
+
+    const parsedAgeGroup = event?.ageGroup ? parseEventAgeRange(event.ageGroup) : null;
+    const parsedName = event?.name ? parseEventAgeRange(event.name) : null;
+    const parsed =
+      parsedAgeGroup && (parsedAgeGroup.minAge !== 0 || parsedAgeGroup.maxAge !== 99)
+        ? parsedAgeGroup
+        : parsedName || parsedAgeGroup || { minAge: 0, maxAge: 99 };
+
     return {
       minAge: hasExplicitMin && Number.isFinite(explicitMin) ? explicitMin : parsed.minAge,
       maxAge: hasExplicitMax && Number.isFinite(explicitMax) ? explicitMax : parsed.maxAge,
@@ -213,6 +281,7 @@ export function buildAthleteTemplateWorkbook({ events, clubName }) {
   const headers = [
     "Họ tên", "Giới tính", "Năm sinh", "Nhóm tuổi (tự động)",
     "Đơn vị/CLB", "Nội dung thi đấu", "Cân nặng (kg)", "Đồng đội", "Mã đội", "Hạt giống",
+    ...(isSchoolTournament ? ["Trường", "Lớp"] : []),
   ];
 
   function getAgeGroup(y, cy) {
@@ -255,6 +324,7 @@ export function buildAthleteTemplateWorkbook({ events, clubName }) {
       "",
       isTeamEvent(event) ? "1" : "",
       i === 0 ? 1 : "",
+      ...(isSchoolTournament ? ["", ""] : []),
     ];
   });
 
@@ -265,7 +335,7 @@ export function buildAthleteTemplateWorkbook({ events, clubName }) {
   const headerRowXml = row(1, headers, 1);
   const sampleRowsXml = samples.map((sample, i) => {
     const r = i + 2;
-    return rowWithFormulas(r, sample, { 3: ageGroupFormula(r), 7: teamFlagFormula(r) }, 2, 0);
+    return rowWithFormulas(r, sample, { 3: ageGroupFormula(r), 7: teamFlagFormula(r) }, 2, 2);
   }).join("");
 
   // Formula rows
@@ -275,10 +345,10 @@ export function buildAthleteTemplateWorkbook({ events, clubName }) {
       const r = start + i;
       return rowWithFormulas(
         r,
-        Array(10).fill(""),
+        Array(isSchoolTournament ? 12 : 10).fill(""),
         { 3: ageGroupFormula(r), 7: teamFlagFormula(r) },
         2,
-        0,
+        2,
       );
     }).join("");
   })();
@@ -288,7 +358,7 @@ export function buildAthleteTemplateWorkbook({ events, clubName }) {
 
   const inputSheet = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<dimension ref="A1:J${TEMPLATE_ROWS + 1}"/>
+<dimension ref="A1:${isSchoolTournament ? "L" : "J"}${TEMPLATE_ROWS + 1}"/>
 <sheetViews><sheetView tabSelected="1" workbookViewId="0"><selection activeCell="A2" sqref="A2"/></sheetView></sheetViews>
 <sheetFormatPr defaultRowHeight="20" customHeight="1"/>
 <cols>
@@ -302,13 +372,14 @@ export function buildAthleteTemplateWorkbook({ events, clubName }) {
   <col min="8" max="8" width="13" customWidth="1"/>
   <col min="9" max="9" width="14" customWidth="1"/>
   <col min="10" max="10" width="14" customWidth="1"/>
+  ${isSchoolTournament ? '<col min="11" max="11" width="24" customWidth="1"/><col min="12" max="12" width="12" customWidth="1"/>' : ""}
 </cols>
 <sheetData>
 ${headerRowXml}
 ${sampleRowsXml}
 ${formulaRowsXml}
 </sheetData>
-<sheetProtection password="${protectionHash}" sheet="1" objects="1" scenarios="1" formatCells="1" formatColumns="1" formatRows="1" insertColumns="1" insertRows="1" insertHyperlinks="1" deleteColumns="1" deleteRows="1" sort="1" autoFilter="1" pivotTables="1" selectLockedCells="1" selectUnlockedCells="0"/>
+<sheetProtection password="${protectionHash}" sheet="1" objects="1" scenarios="1" formatCells="1" formatColumns="1" formatRows="1" insertColumns="1" insertRows="0" insertHyperlinks="1" deleteColumns="1" deleteRows="0" sort="1" autoFilter="1" pivotTables="1" selectLockedCells="1" selectUnlockedCells="0"/>
 <dataValidations count="3">
   <dataValidation type="list" allowBlank="1" showDropDown="0" showErrorMessage="1"
     errorTitle="Gioi tinh khong hop le" error="Chi duoc chon Nam hoac Nu"
@@ -361,20 +432,24 @@ ${formulaRowsXml}
     row(11, ["H - Đồng đội",        "TỰ ĐỘNG: nội dung đồng đội hiện Có, nội dung cá nhân hiện Không."]),
     row(12, ["I - Mã đội",          "Chỉ dùng cho nội dung đồng đội. Chọn số 1-99; các VĐV cùng CLB và cùng mã thuộc cùng một đội."]),
     row(13, ["J - Hạt giống",       "Tùy chọn. Chỉ nhập số từ 1 đến 8 nếu VĐV được xếp hạt giống."]),
-    row(14, ["", ""]),
-    row(15, ["LƯU Ý QUAN TRỌNG", ""], 1),
-    row(16, ["1.", "NHẬP NĂM SINH VÀ CHỌN GIỚI TÍNH TRƯỚC, sau đó bấm cột F → danh sách nội dung sẽ TỰ LỌC."]),
-    row(17, ["2.", "Nếu không nhập năm sinh, danh sách nội dung sẽ hiện tất cả."]),
-    row(18, ["3.", "Một VĐV thi nhiều nội dung → nhập NHIỀU DÒNG, mỗi dòng một nội dung."]),
-    row(19, ["4.", "Nội dung đồng đội: nhập cùng Mã đội cho các thành viên cùng đội."]),
-    row(20, ["5.", "Sau khi điền xong, lưu file và gửi lại cho BTC hoặc nhập trực tiếp vào phần mềm."]),
-    row(21, ["6.", "Không xóa hoặc thay đổi dòng tiêu đề (dòng 1 màu đậm)."]),
-    row(22, ["7.", "Chỉ nhập, sửa hoặc xóa dữ liệu trong các ô cho phép. Không xóa dòng/cột để bảo toàn công thức."]),
+    ...(isSchoolTournament ? [
+      row(14, ["K - Trường",          "Nhập tên trường của VĐV."]),
+      row(15, ["L - Lớp",             "Nhập tên lớp của VĐV."]),
+    ] : []),
+    row(isSchoolTournament ? 16 : 14, ["", ""]),
+    row(isSchoolTournament ? 17 : 15, ["LƯU Ý QUAN TRỌNG", ""], 1),
+    row(isSchoolTournament ? 18 : 16, ["1.", "NHẬP NĂM SINH VÀ CHỌN GIỚI TÍNH TRƯỚC, sau đó bấm cột F → danh sách nội dung sẽ TỰ LỌC."]),
+    row(isSchoolTournament ? 19 : 17, ["2.", "Nếu không nhập năm sinh, danh sách nội dung sẽ hiện tất cả."]),
+    row(isSchoolTournament ? 20 : 18, ["3.", "Một VĐV thi nhiều nội dung → nhập NHIỀU DÒNG, mỗi dòng một nội dung."]),
+    row(isSchoolTournament ? 21 : 19, ["4.", "Nội dung đồng đội: nhập cùng Mã đội cho các thành viên cùng đội."]),
+    row(isSchoolTournament ? 22 : 20, ["5.", "Sau khi điền xong, lưu file và gửi lại cho BTC hoặc nhập trực tiếp vào phần mềm."]),
+    row(isSchoolTournament ? 23 : 21, ["6.", "Không xóa hoặc thay đổi dòng tiêu đề (dòng 1 màu đậm)."]),
+    row(isSchoolTournament ? 24 : 22, ["7.", "Có thể xóa 3 dòng mẫu hoặc ghi đè trực tiếp. Không xóa cột hoặc dòng tiêu đề (dòng 1) để bảo toàn công thức."]),
   ].join("");
 
   const guideSheet = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<dimension ref="A1:B22"/>
+<dimension ref="A1:B${isSchoolTournament ? 24 : 22}"/>
 <sheetViews><sheetView workbookViewId="0"/></sheetViews>
 <sheetFormatPr defaultRowHeight="20"/>
 <cols>
@@ -406,8 +481,9 @@ export async function downloadAthleteImportTemplate({
   tournamentName,
   events,
   clubName = "",
+  isSchoolTournament = false,
 }) {
-  const bytes = buildAthleteTemplateWorkbook({ events, clubName });
+  const bytes = buildAthleteTemplateWorkbook({ events, clubName, isSchoolTournament });
   const fileName = `mau_nhap_vdv_${tournamentName || "giai_dau"}.xlsx`;
 
   if (window.electronAPI?.saveExportFile) {

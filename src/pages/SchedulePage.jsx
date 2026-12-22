@@ -2853,6 +2853,8 @@ export default function SchedulePage() {
       <SmartScheduleProModal
         isOpen={showSmartScheduleModal}
         onClose={() => setShowSmartScheduleModal(false)}
+        tournamentId={tournament?.id}
+        tournamentName={tournament?.name}
         categories={categories}
         existingSchedule={schedule}
         tournamentDays={tournamentDays}
@@ -2862,7 +2864,7 @@ export default function SchedulePage() {
         customEvents={customEvents?.length ? customEvents : (tournament?.customEvents || [])}
         scheduleConfig={tournament?.scheduleConfig}
         matchDurations={tournament?.scheduleConfig?.durations || matchDurations}
-        onApplySchedule={(newSchedule, selectedPlan) => {
+        onApplySchedule={(newSchedule, selectedPlan, _solveResult, ruleContext = {}) => {
           setPreviousScheduleSnapshot({ ...schedule });
           const sigmaPageMap = computeSigmaPageMap(newSchedule, categories);
           const syncedSchedule = Object.fromEntries(
@@ -2881,8 +2883,11 @@ export default function SchedulePage() {
             matCount,
             durations: matchDurations,
             minRestMinutes: tournament?.scheduleConfig?.athleteRestMinutes ?? 15,
+            ...ruleContext,
           });
           if (!localAudit.valid) {
+            toast.error("Không thể áp dụng lịch có vi phạm ràng buộc bắt buộc.");
+            return false;
             toast.warning(`Lịch có ${localAudit.issues.length} cảnh báo kiểm định cục bộ: ${localAudit.issues[0]}`);
           } else {
             toast.success(

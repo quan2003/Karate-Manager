@@ -8,6 +8,7 @@ import * as XLSX from "xlsx";
  * Xuất dữ liệu VĐV ra file Excel
  */
 export async function exportToExcel(data) {
+  const includeSchoolFields = Boolean(data.isSchoolTournament) || (data.athletes || []).some((a) => a.school || a.athleteClass || a.className);
   // Tạo workbook
   const wb = XLSX.utils.book_new();
 
@@ -40,6 +41,7 @@ export async function exportToExcel(data) {
     "Ngày sinh",
     "Giới tính",
     "CLB",
+    ...(includeSchoolFields ? ["Trường", "Lớp"] : []),
     "Nội dung",
     "Cân nặng (kg)",
     "Đồng đội",
@@ -62,6 +64,7 @@ export async function exportToExcel(data) {
       birthDisplay,
       a.gender === "male" ? "Nam" : (a.gender === "female" ? "Nữ" : "—"),
       a.club || data.clubName || "",
+      ...(includeSchoolFields ? [a.school || "", a.athleteClass || a.className || ""] : []),
       a.eventName,
       a.weight || "",
       a.isTeam ? "Có" : "Không",
@@ -82,6 +85,7 @@ export async function exportToExcel(data) {
     { wch: 12 }, // Ngày sinh
     { wch: 10 }, // Giới tính
     { wch: 25 }, // CLB
+    ...(includeSchoolFields ? [{ wch: 24 }, { wch: 12 }] : []),
     { wch: 30 }, // Nội dung
     { wch: 12 }, // Cân nặng
     { wch: 10 }, // Đồng đội

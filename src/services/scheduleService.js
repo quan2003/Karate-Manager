@@ -431,6 +431,9 @@ export function getCategoryAgeGroupInfo(category) {
   const normalizedExplicit = normalizeAgeText(explicitAge);
   const normalizedName = normalizeAgeText(category.name);
   const text = normalizedExplicit || normalizedName;
+  // Only an explicit age field may use a bare `18+` form.  In a category
+  // name, `68+`/`86+` are Kumite weight classes, not age groups.
+  const hasAgeContext = Boolean(normalizedExplicit) || text.includes("tuoi") || text.includes("senior");
 
   if (text.includes("vo dich tuyet doi")) {
     return {
@@ -462,7 +465,9 @@ export function getCategoryAgeGroupInfo(category) {
     };
   }
 
-  const overMatch = text.match(/(?:tren\s*(\d+)|(\d+)\s*tuoi\s*tro\s*len|(\d+)\s*\+)/);
+  const overMatch = hasAgeContext
+    ? text.match(/(?:tren\s*(\d+)|(\d+)\s*tuoi\s*tro\s*len|(\d+)\s*\+)/)
+    : null;
   if (overMatch) {
     const age = Number(overMatch[1] || overMatch[2] || overMatch[3]);
     return {

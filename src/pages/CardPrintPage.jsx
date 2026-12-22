@@ -155,6 +155,12 @@ function Card({ person, tournament, settings, photoUrl, qrDataUrl, compact = fal
         <div className="credential-info">
           <div>{!settings.hideInfoLabels && <b>Họ và tên:</b>}<span>{person.name || "Chưa cập nhật"}</span></div>
           <div>{!settings.hideInfoLabels && <b>Đơn vị:</b>}<span>{person.club || "Chưa cập nhật"}</span></div>
+          {Boolean(tournament?.isSchoolTournament) && person.role === "athlete" && (person.school || person.athleteClass) && (
+            <div>
+              {!settings.hideInfoLabels && <b>Trường/Lớp:</b>}
+              <span>{[person.school, person.athleteClass].filter(Boolean).join(" - ")}</span>
+            </div>
+          )}
         </div>
       </div>
       <div className={`credential-sponsors ${sponsorLogos.length === 0 ? "credential-sponsors--empty" : ""}`} style={{ "--sponsor-count": Math.max(sponsorLogos.length, 1) }}>{sponsorLogos.length === 0 && <span>VỊ TRÍ LOGO NHÀ TÀI TRỢ</span>}{sponsorLogos.map((logo, index) => <span className="credential-sponsor-slot" key={`${index}:${logo.slice(-16)}`}><img src={logo} alt={`Logo nhà tài trợ ${index + 1}`} /></span>)}</div>
@@ -217,7 +223,9 @@ export default function CardPrintPage() {
         const profileId = normalize(athlete.profileId) || normalize(athlete.athleteId);
         const identity = profileId || athleteCode || `${normalize(athlete.name).toLowerCase()}:${normalize(athlete.club).toLowerCase()}`;
         const key = `athlete:${identity}`;
-        const current = athleteMap.get(key) || { key, role: "athlete", name: athlete.name, club: athlete.club, code: athleteCode, profileId, athleteId: normalize(athlete.athleteId), mediaId: normalize(athlete.athleteId), country: athlete.country || "VN", categoryNames: [], matNumbers: [], competitions: [] };
+        const current = athleteMap.get(key) || { key, role: "athlete", name: athlete.name, club: athlete.club, school: athlete.school || "", athleteClass: athlete.athleteClass || athlete.className || "", code: athleteCode, profileId, athleteId: normalize(athlete.athleteId), mediaId: normalize(athlete.athleteId), country: athlete.country || "VN", categoryNames: [], matNumbers: [], competitions: [] };
+        if (!current.school && athlete.school) current.school = athlete.school;
+        if (!current.athleteClass && (athlete.athleteClass || athlete.className)) current.athleteClass = athlete.athleteClass || athlete.className;
         if (category.name && !current.categoryNames.includes(category.name)) current.categoryNames.push(category.name);
         const mat = normalize(tournament.schedule?.[category.id]?.mat);
         if (mat && !current.matNumbers.includes(mat)) current.matNumbers.push(mat);

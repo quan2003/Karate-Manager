@@ -1,5 +1,6 @@
 import jsPDF from "jspdf";
 import html2canvas from "html2canvas";
+import JSZip from "jszip";
 import { isTrialLicense, getCurrentLicense } from "./licenseService";
 import { BRONZE_MODES, resolveBronzeMode } from "../domain/bronzeMode.js";
 import packageJson from "../../package.json";
@@ -325,6 +326,7 @@ export async function exportBracketToPDF(
   const scheduleInfo = options.scheduleInfo || null;
   const splitSettings = options.splitSettings || null;
   const sponsorLogos = options.sponsorLogos || null;
+  const hideTeamMembers = Boolean(options.hideTeamMembers);
 
   try {
     const originalCursor = document.body.style.cursor;
@@ -335,7 +337,7 @@ export async function exportBracketToPDF(
     if (isElectronPdfAvailable()) {
       if (numSplits <= 1) {
         // Single page
-        const html = generateBracketHTML(category, tournamentName, scheduleInfo, null, 1, 1, sponsorLogos);
+        const html = generateBracketHTML(category, tournamentName, scheduleInfo, null, 1, 1, sponsorLogos, hideTeamMembers);
         const processedHtml = await processHtmlImages(html);
         const fullDoc = wrapAsFullDocument(processedHtml);
 
@@ -355,7 +357,7 @@ export async function exportBracketToPDF(
         const pages = [];
         for (let half = 0; half < numSplits; half++) {
           const splitSchedule = { ...scheduleInfo, splitLabel: `Trận ${half + 1}/${numSplits}` };
-          const html = generateBracketHTML(category, tournamentName, splitSchedule, half, half + 1, numSplits, sponsorLogos);
+          const html = generateBracketHTML(category, tournamentName, splitSchedule, half, half + 1, numSplits, sponsorLogos, hideTeamMembers);
           const processedHtml = await processHtmlImages(html);
           pages.push({
             htmlContent: wrapAsFullDocument(processedHtml),
@@ -381,13 +383,13 @@ export async function exportBracketToPDF(
     let pdf = null;
 
     if (numSplits <= 1) {
-      const html = generateBracketHTML(category, tournamentName, scheduleInfo, null, 1, 1, sponsorLogos);
+      const html = generateBracketHTML(category, tournamentName, scheduleInfo, null, 1, 1, sponsorLogos, hideTeamMembers);
       const canvas = await renderBracketToCanvas(html);
       pdf = addCanvasPage(null, canvas, true);
     } else {
       for (let half = 0; half < numSplits; half++) {
         const splitSchedule = { ...scheduleInfo, splitLabel: `Trận ${half + 1}/${numSplits}` };
-        const html = generateBracketHTML(category, tournamentName, splitSchedule, half, half + 1, numSplits, sponsorLogos);
+        const html = generateBracketHTML(category, tournamentName, splitSchedule, half, half + 1, numSplits, sponsorLogos, hideTeamMembers);
         const canvas = await renderBracketToCanvas(html);
         pdf = half === 0 ? addCanvasPage(null, canvas, true) : addCanvasPage(pdf, canvas, false);
       }
@@ -423,8 +425,10 @@ export async function exportAllBracketsToPDF(
   schedule = null,
   splitSettings = null,
   sponsorLogos = null,
-  onProgress = null
+  onProgress = null,
+  options = {}
 ) {
+  const hideTeamMembers = Boolean(options?.hideTeamMembers);
   const categoriesWithBracket = categories.filter((c) => c.bracket);
 
   const getExportSplitIndexes = (category) => {
@@ -495,7 +499,7 @@ export async function exportAllBracketsToPDF(
             ? { ...scheduleInfo, splitLabel: `Trận ${half + 1}/${numSplits}` }
             : scheduleInfo;
           const splitHalf = numSplits > 1 ? half : null;
-          const html = generateBracketHTML(category, tournamentName, splitSchedule, splitHalf, half + 1, numSplits, sponsorLogos);
+          const html = generateBracketHTML(category, tournamentName, splitSchedule, splitHalf, half + 1, numSplits, sponsorLogos, hideTeamMembers);
           const processedHtml = await processHtmlImages(html);
           pages.push({
             htmlContent: wrapAsFullDocument(processedHtml),
@@ -556,7 +560,7 @@ export async function exportAllBracketsToPDF(
           ? { ...scheduleInfo, splitLabel: `Trận ${half + 1}/${numSplits}` }
           : scheduleInfo;
         const splitHalf = numSplits > 1 ? half : null;
-        const html = generateBracketHTML(category, tournamentName, splitSchedule, splitHalf, half + 1, numSplits, sponsorLogos);
+        const html = generateBracketHTML(category, tournamentName, splitSchedule, splitHalf, half + 1, numSplits, sponsorLogos, hideTeamMembers);
         const canvas = await renderBracketToCanvas(html);
         if (pageCount === 0) {
           pdf = addCanvasPage(null, canvas, true);
@@ -585,6 +589,214 @@ export async function exportAllBracketsToPDF(
 }
 
 // ====================================================================
+/**
+ * Export multiple independent multi-page bracket PDFs into a single folder
+ * (1 folder dialog in Electron, or 1 ZIP file in browser fallback).
+ */
+export async function exportBatchBracketsToFolder(
+  batches,
+  folderName = "Sigma_Theo_CLB",
+  schedule = null,
+  splitSettings = null,
+  sponsorLogos = null,
+  onProgress = null,
+  options = {}
+) {
+  const hideTeamMembers = Boolean(options?.hideTeamMembers);
+  const validBatches = (batches || [])
+    .map((batch) => ({
+      ...batch,
+      categories: (batch.categories || []).filter((c) => c.bracket),
+    }))
+    .filter((batch) => batch.categories.length > 0);
+
+  if (validBatches.length === 0) {
+    return { success: false, error: "Không có hạng mục nào đã bốc thăm để xuất!" };
+  }
+
+  const getExportSplitIndexes = (category) => {
+    const splitCount = getSplitCount(category, splitSettings);
+    const requestedIndexes = Array.isArray(category.exportSplitIndexes)
+      ? category.exportSplitIndexes
+      : null;
+
+    if (!requestedIndexes) {
+      return Array.from({ length: splitCount }, (_, index) => index);
+    }
+
+    return [...new Set(requestedIndexes)]
+      .map(Number)
+      .filter((index) => Number.isInteger(index) && index >= 0 && index < splitCount)
+      .sort((a, b) => a - b);
+  };
+
+  const totalPages = validBatches.reduce(
+    (sum, batch) =>
+      sum +
+      batch.categories.reduce(
+        (catSum, category) => catSum + getExportSplitIndexes(category).length,
+        0
+      ),
+    0
+  );
+
+  if (totalPages === 0) {
+    return { success: false, error: "Không có nhánh Sigma nào được chọn để xuất!" };
+  }
+
+  const reportProgress = (percent, label = "") => {
+    if (onProgress) onProgress({ percent, label });
+  };
+
+  const originalCursor = document.body.style.cursor;
+  document.body.style.cursor = "wait";
+
+  try {
+    if (isElectronPdfAvailable() && window.electronAPI?.pdf?.printBracketBatch) {
+      const preparedBatches = [];
+      let preparedPages = 0;
+
+      for (let b = 0; b < validBatches.length; b++) {
+        const batch = validBatches[b];
+        const pages = [];
+
+        for (let i = 0; i < batch.categories.length; i++) {
+          const category = batch.categories[i];
+          const numSplits = getSplitCount(category, splitSettings);
+          const splitIndexes = getExportSplitIndexes(category);
+
+          for (const half of splitIndexes) {
+            let scheduleInfo = schedule ? schedule[category.id] : null;
+            if (numSplits > 1 && schedule) {
+              const splitKey = `${category.id}_split${half}`;
+              if (schedule[splitKey]) scheduleInfo = schedule[splitKey];
+            }
+            const splitSchedule =
+              numSplits > 1
+                ? { ...scheduleInfo, splitLabel: `Trận ${half + 1}/${numSplits}` }
+                : scheduleInfo;
+            const splitHalf = numSplits > 1 ? half : null;
+            const html = generateBracketHTML(
+              category,
+              batch.tournamentName || "",
+              splitSchedule,
+              splitHalf,
+              half + 1,
+              numSplits,
+              sponsorLogos,
+              hideTeamMembers
+            );
+            const processedHtml = await processHtmlImages(html);
+            pages.push({ htmlContent: wrapAsFullDocument(processedHtml) });
+            preparedPages++;
+            const pct = Math.round((preparedPages / Math.max(totalPages, 1)) * 20);
+            reportProgress(pct, `Đang chuẩn bị (${b + 1}/${validBatches.length}): ${batch.filename}`);
+          }
+        }
+
+        if (pages.length > 0) {
+          preparedBatches.push({ filename: batch.filename, pages });
+        }
+      }
+
+      reportProgress(20, "Chọn thư mục lưu các file PDF...");
+      const stopElectronProgress = window.electronAPI?.pdf?.onProgress?.((progress) => {
+        const current = progress?.current || 0;
+        const total = progress?.total || totalPages || 1;
+        const renderPercent = 20 + Math.round((current / total) * 78);
+        reportProgress(Math.min(renderPercent, 98), `Đang xuất PDF (${current}/${total} trang)...`);
+      });
+
+      let result;
+      try {
+        result = await window.electronAPI.pdf.printBracketBatch({
+          batches: preparedBatches,
+          folderName,
+        });
+      } finally {
+        if (stopElectronProgress) stopElectronProgress();
+      }
+
+      document.body.style.cursor = originalCursor;
+      if (result?.success) {
+        reportProgress(100, "Hoàn tất");
+      }
+      return result;
+    }
+
+    // Browser fallback: bundle all club PDFs into one ZIP download
+    const zip = new JSZip();
+    let donePages = 0;
+
+    for (let b = 0; b < validBatches.length; b++) {
+      const batch = validBatches[b];
+      let pdf = null;
+      let pageCount = 0;
+
+      for (let i = 0; i < batch.categories.length; i++) {
+        const category = batch.categories[i];
+        const numSplits = getSplitCount(category, splitSettings);
+        const splitIndexes = getExportSplitIndexes(category);
+
+        for (const half of splitIndexes) {
+          let scheduleInfo = schedule ? schedule[category.id] : null;
+          if (numSplits > 1 && schedule) {
+            const splitKey = `${category.id}_split${half}`;
+            if (schedule[splitKey]) scheduleInfo = schedule[splitKey];
+          }
+          const splitSchedule =
+            numSplits > 1
+              ? { ...scheduleInfo, splitLabel: `Trận ${half + 1}/${numSplits}` }
+              : scheduleInfo;
+          const splitHalf = numSplits > 1 ? half : null;
+          const html = generateBracketHTML(
+            category,
+            batch.tournamentName || "",
+            splitSchedule,
+            splitHalf,
+            half + 1,
+            numSplits,
+            sponsorLogos,
+            hideTeamMembers
+          );
+          const canvas = await renderBracketToCanvas(html);
+          pdf = pageCount === 0 ? addCanvasPage(null, canvas, true) : addCanvasPage(pdf, canvas, false);
+          pageCount++;
+          donePages++;
+          reportProgress(
+            Math.round((donePages / Math.max(totalPages, 1)) * 90),
+            `Đang tạo PDF (${b + 1}/${validBatches.length}): ${batch.filename}`
+          );
+        }
+      }
+
+      if (pdf) {
+        const blob = pdf.output("blob");
+        zip.file(batch.filename, blob);
+      }
+    }
+
+    reportProgress(95, "Đang nén thư mục ZIP...");
+    const zipBlob = await zip.generateAsync({ type: "blob" });
+    const url = URL.createObjectURL(zipBlob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${folderName}.zip`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+
+    reportProgress(100, "Hoàn tất");
+    document.body.style.cursor = originalCursor;
+    return { success: true, fileCount: validBatches.length, pageCount: totalPages };
+  } catch (error) {
+    console.error("Lỗi xuất PDF theo thư mục:", error);
+    document.body.style.cursor = originalCursor;
+    return { success: false, error: error.message };
+  }
+}
+
 // EXPORT SIGMA BY CLUB
 // Generates a per-club summary sheet: one page per club, listing every
 // athlete/team from that club across all selected categories, with
@@ -781,7 +993,8 @@ export async function exportSigmaByClubToPDF(
   tournamentName = 'Giai_dau',
   filename = null,
   sponsorLogos = null,
-  onProgress = null
+  onProgress = null,
+  options = {}
 ) {
   const categoriesWithBracket = categories.filter(c => c.bracket);
   if (categoriesWithBracket.length === 0) {
@@ -1130,7 +1343,7 @@ export async function exportScoreSheetToPDF(
  * Generate HTML cho bracket từ category data
  * Style: SportData gradients, Box Logo, Referees, Footer custom
  */
-function generateBracketHTML(category, tournamentName = "", scheduleInfo = null, splitHalf = null, splitIndex = 1, totalSplits = 1, sponsorLogos = null) {
+function generateBracketHTML(category, tournamentName = "", scheduleInfo = null, splitHalf = null, splitIndex = 1, totalSplits = 1, sponsorLogos = null, hideTeamMembers = false) {
   const { bracket, name } = category;
   if (!bracket || !bracket.matches) return "<div>Không có dữ liệu</div>";
   const isTeamBracket = bracket.isTeamBracket || false;
@@ -1635,7 +1848,7 @@ function generateBracketHTML(category, tournamentName = "", scheduleInfo = null,
       
       // Cell 1
       const name1 = athlete1?.name || "";
-      const club1 = !isTeamBracket ? (athlete1?.club || "") : (athlete1?.members?.map(m => m.name.trim().split(/\s+/).pop()).join(', ') || "");
+      const club1 = !isTeamBracket ? (athlete1?.club || "") : (hideTeamMembers ? "" : (athlete1?.members?.map(m => m.name.trim().split(/\s+/).pop()).join(', ') || ""));
       html += `<div class="pdf-cell aka ${isWinner1 ? "winner" : ""} ${athlete1?.disqualified ? "disqualified" : ""} ${!athlete1 ? "empty" : ""}" style="font-size: ${getFontSize(name1, "name")};">`;
       html += `<span class="pdf-name">${name1}</span>`;
       if (club1) html += `<span class="pdf-club" style="font-size: ${getFontSize(club1, "club")};">(${club1})</span>`;
@@ -1644,7 +1857,7 @@ function generateBracketHTML(category, tournamentName = "", scheduleInfo = null,
 
       // Cell 2
       const name2 = athlete2?.name || "";
-      const club2 = !isTeamBracket ? (athlete2?.club || "") : (athlete2?.members?.map(m => m.name.trim().split(/\s+/).pop()).join(', ') || "");
+      const club2 = !isTeamBracket ? (athlete2?.club || "") : (hideTeamMembers ? "" : (athlete2?.members?.map(m => m.name.trim().split(/\s+/).pop()).join(', ') || ""));
       html += `<div class="pdf-cell ao ${isWinner2 ? "winner" : ""} ${athlete2?.disqualified ? "disqualified" : ""} ${!athlete2 ? "empty" : ""}" style="margin-top: ${athleteGap}px; font-size: ${getFontSize(name2, "name")};">`;
       html += `<span class="pdf-name">${name2}</span>`;
       if (club2) html += `<span class="pdf-club" style="font-size: ${getFontSize(club2, "club")};">(${club2})</span>`;
@@ -1671,7 +1884,7 @@ function generateBracketHTML(category, tournamentName = "", scheduleInfo = null,
       if (isLastRound) {
         const champOffset = -(connectorWidth + 5);
         const champName = winner?.name || "";
-        const champClub = !isTeamBracket ? (winner?.club || "") : (winner?.members?.map(m => m.name.trim().split(/\s+/).pop()).join(', ') || "");
+        const champClub = !isTeamBracket ? (winner?.club || "") : (hideTeamMembers ? "" : (winner?.members?.map(m => m.name.trim().split(/\s+/).pop()).join(', ') || ""));
         
         html += `<div class="pdf-champion-connector" style="top: ${lineCenter}px; right: ${champOffset}px;"></div>`;
         html += `<div class="pdf-champion-slot" style="top: ${lineCenter - cellHeight / 2}px; right: ${champOffset}px; font-size: ${getFontSize(champName, "name")};">`;

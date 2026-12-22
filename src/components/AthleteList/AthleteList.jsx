@@ -8,6 +8,7 @@ export default function AthleteList({
   onDelete,
   onClearAll,
   category,
+  isSchoolTournament = false,
 }) {
   const [searchTerm, setSearchTerm] = useState("");
   const isTeamEvent = isTeamCategory(category);
@@ -15,7 +16,9 @@ export default function AthleteList({
   const filteredAthletes = athletes.filter(
     (athlete) =>
       athlete.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      athlete.club?.toLowerCase().includes(searchTerm.toLowerCase())
+      athlete.club?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      athlete.school?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (athlete.athleteClass || athlete.className || "").toLowerCase().includes(searchTerm.toLowerCase())
   );
 
   const getFlagEmoji = (countryCode) => {
@@ -98,6 +101,8 @@ export default function AthleteList({
                   <th>Giới tính</th>
                   <th>Ngày sinh</th>
                   <th>Đơn vị</th>
+                  {isSchoolTournament && <th>Trường</th>}
+                  {isSchoolTournament && <th>Lớp</th>}
                   {category?.type === "kumite" && <th>Cân nặng</th>}
                   <th>Quốc gia</th>
                   <th>Đ.Đội</th>
@@ -120,6 +125,8 @@ export default function AthleteList({
                         : "-"}
                     </td>
                     <td className="col-club">{athlete.club || "-"}</td>
+                    {isSchoolTournament && <td className="col-school">{athlete.school || "-"}</td>}
+                    {isSchoolTournament && <td className="col-class">{athlete.athleteClass || athlete.className || "-"}</td>}
                     {category?.type === "kumite" && (
                       <td className="col-weight">{athlete.weight || "-"}</td>
                     )}

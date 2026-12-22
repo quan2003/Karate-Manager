@@ -1818,43 +1818,31 @@ ipcMain.handle(
  * Render multiple bracket HTML pages into a single merged PDF.
  * Each page is measured individually in its hidden window.
  */
-ipcMain.handle("pdf:printBracketMulti", async (event, { pages, filename }) => {
-  const tmpFiles = [];
-  try {
-    const result = await dialog.showSaveDialog(mainWindow, {
-      title: "Lưu tất cả sơ đồ thi đấu PDF",
-      defaultPath: filename || "tat_ca_so_do.pdf",
-      filters: [{ name: "PDF File", extensions: ["pdf"] }],
+async function renderBracketPagesToPdfBytes(pages, tmpFiles, onPageDone) {
+  const mergedPdf = await PDFDocument.create();
+
+  // A3 landscape constants
+  const A3_W_IN = 420 / 25.4;
+  const A3_H_IN = 297 / 25.4;
+  const MARGIN_IN = 0.2;
+  const printableW_px = (A3_W_IN - MARGIN_IN * 2) * 96;
+  const printableH_px = (A3_H_IN - MARGIN_IN * 2) * 96;
+
+  for (let i = 0; i < pages.length; i++) {
+    const { htmlContent } = pages[i];
+
+    const printWin = new BrowserWindow({
+      show: false,
+      width: 4000,
+      height: 3000,
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true,
+        offscreen: true,
+      },
     });
 
-    if (result.canceled || !result.filePath) {
-      return { success: false, canceled: true };
-    }
-
-    // Merge all pages into one PDF using pdf-lib
-    const mergedPdf = await PDFDocument.create();
-
-    // A3 landscape constants
-    const A3_W_IN = 420 / 25.4;
-    const A3_H_IN = 297 / 25.4;
-    const MARGIN_IN = 0.2;
-    const printableW_px = (A3_W_IN - MARGIN_IN * 2) * 96;
-    const printableH_px = (A3_H_IN - MARGIN_IN * 2) * 96;
-
-    for (let i = 0; i < pages.length; i++) {
-      const { htmlContent } = pages[i];
-
-      const printWin = new BrowserWindow({
-        show: false,
-        width: 4000,
-        height: 3000,
-        webPreferences: {
-          nodeIntegration: false,
-          contextIsolation: true,
-          offscreen: true,
-        },
-      });
-
+    try {
       const tmpFile = writeTempHtml(htmlContent);
       tmpFiles.push(tmpFile);
       await printWin.loadFile(tmpFile);
@@ -1904,8 +1892,6 @@ ipcMain.handle("pdf:printBracketMulti", async (event, { pages, filename }) => {
         scale: 1,
       });
 
-      printWin.close();
-
       // Merge this page into the combined PDF
       const pagePdf = await PDFDocument.load(pdfBuffer);
       const copiedPages = await mergedPdf.copyPages(
@@ -1913,20 +1899,47 @@ ipcMain.handle("pdf:printBracketMulti", async (event, { pages, filename }) => {
         pagePdf.getPageIndices(),
       );
       copiedPages.forEach((page) => mergedPdf.addPage(page));
-
-      // Notify renderer of progress
-      if (mainWindow && mainWindow.webContents) {
-        mainWindow.webContents.send("pdf:progress", {
-          current: i + 1,
-          total: pages.length,
-        });
-      }
+    } finally {
+      if (!printWin.isDestroyed()) printWin.close();
     }
+
+    if (typeof onPageDone === "function") {
+      onPageDone(i + 1);
+    }
+  }
+
+  return mergedPdf.save();
+}
+
+ipcMain.handle("pdf:printBracketMulti", async (event, { pages, filename }) => {
+  const tmpFiles = [];
+  try {
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: "Lưu tất cả sơ đồ thi đấu PDF",
+      defaultPath: filename || "tat_ca_so_do.pdf",
+      filters: [{ name: "PDF File", extensions: ["pdf"] }],
+    });
+
+    if (result.canceled || !result.filePath) {
+      return { success: false, canceled: true };
+    }
+
+    const mergedBytes = await renderBracketPagesToPdfBytes(
+      pages,
+      tmpFiles,
+      (current) => {
+        if (mainWindow && mainWindow.webContents) {
+          mainWindow.webContents.send("pdf:progress", {
+            current,
+            total: pages.length,
+          });
+        }
+      },
+    );
 
     // Cleanup temp files
     tmpFiles.forEach((f) => cleanupTempFile(f));
 
-    const mergedBytes = await mergedPdf.save();
     fs.writeFileSync(result.filePath, Buffer.from(mergedBytes));
     return {
       success: true,
@@ -1936,6 +1949,73 @@ ipcMain.handle("pdf:printBracketMulti", async (event, { pages, filename }) => {
   } catch (error) {
     tmpFiles.forEach((f) => cleanupTempFile(f));
     console.error("Error in pdf:printBracketMulti:", error);
+    return { success: false, error: error.message };
+  }
+});
+
+// Choose one folder and render multiple multi-page bracket PDFs into it.
+ipcMain.handle("pdf:printBracketBatch", async (event, { batches, folderName }) => {
+  const tmpFiles = [];
+  try {
+    if (!Array.isArray(batches) || batches.length === 0) {
+      return { success: false, error: "Danh sách PDF xuất không hợp lệ." };
+    }
+
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: "Chọn thư mục lưu các file PDF",
+      defaultPath: app.getPath("documents"),
+      properties: ["openDirectory", "createDirectory"],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { success: false, canceled: true };
+    }
+
+    const exportDirectory = createBatchExportDirectory(
+      result.filePaths[0],
+      folderName || "Sigma_Theo_CLB",
+    );
+    const totalPages = batches.reduce(
+      (sum, batch) => sum + (Array.isArray(batch?.pages) ? batch.pages.length : 0),
+      0,
+    );
+    let completedPages = 0;
+
+    for (let index = 0; index < batches.length; index += 1) {
+      const batch = batches[index] || {};
+      const pages = Array.isArray(batch.pages) ? batch.pages : [];
+      if (pages.length === 0) continue;
+
+      const mergedBytes = await renderBracketPagesToPdfBytes(
+        pages,
+        tmpFiles,
+        () => {
+          completedPages += 1;
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send("pdf:progress", {
+              current: completedPages,
+              total: Math.max(totalPages, 1),
+            });
+          }
+        },
+      );
+
+      const fileName = sanitizeExportFileName(
+        batch.filename,
+        `CLB_${index + 1}_sigma.pdf`,
+      );
+      fs.writeFileSync(path.join(exportDirectory, fileName), Buffer.from(mergedBytes));
+    }
+
+    tmpFiles.forEach((f) => cleanupTempFile(f));
+    return {
+      success: true,
+      directoryPath: exportDirectory,
+      fileCount: batches.length,
+      pageCount: totalPages,
+    };
+  } catch (error) {
+    tmpFiles.forEach((f) => cleanupTempFile(f));
+    console.error("Error in pdf:printBracketBatch:", error);
     return { success: false, error: error.message };
   }
 });

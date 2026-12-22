@@ -615,6 +615,7 @@ export default function CategoryPage() {
             onImport={handleImportAthletes}
             onClearAll={handleClearAllAthletes}
             category={category}
+            isSchoolTournament={Boolean(tournament?.isSchoolTournament)}
             activeHint={activeHint}
           />
         </div>
@@ -628,6 +629,7 @@ export default function CategoryPage() {
             onSubmit={handleAddAthlete}
             onCancel={() => setShowAddModal(false)}
             category={category}
+            isSchoolTournament={Boolean(tournament?.isSchoolTournament)}
           />
         </Modal>
         {/* Edit Athlete Modal */}
@@ -642,6 +644,7 @@ export default function CategoryPage() {
               onSubmit={handleEditAthlete}
               onCancel={() => setEditingAthlete(null)}
               category={category}
+              isSchoolTournament={Boolean(tournament?.isSchoolTournament)}
             />
           )}
         </Modal>

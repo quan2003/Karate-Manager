@@ -19,6 +19,7 @@ import {
   KSPORT_CLOUD_API_URL,
   getCloudAuthHeaders,
 } from "../services/cloudSyncService";
+import { collectOrphanClubsInTournament } from "../utils/clubNameNormalization";
 import { useOnboarding } from "../context/OnboardingContext";
 import appIcon from "../assets/icon.png";
 import * as XLSX from "xlsx";
@@ -32,6 +33,7 @@ export default function AthletesPage() {
   const { activeHint, clearHint } = useOnboarding();
 
   const tournament = tournaments.find((t) => t.id === id);
+  const isSchoolTournament = Boolean(tournament?.isSchoolTournament);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [filterCategory, setFilterCategory] = useState("all");
@@ -106,6 +108,8 @@ export default function AthletesPage() {
     return Array.from(clubs).sort();
   }, [allAthletes]);
 
+  const orphanClubsInResults = collectOrphanClubsInTournament(tournament);
+
   const filteredAthletes = useMemo(() => {
     return allAthletes.filter((a) => {
       if (filterCategory !== "all" && a.categoryId !== filterCategory) return false;
@@ -113,7 +117,12 @@ export default function AthletesPage() {
       if (filterGender !== "all" && a.gender !== filterGender) return false;
       if (searchQuery.trim() !== "") {
         const q = searchQuery.toLowerCase();
-        if (!a.name.toLowerCase().includes(q) && !(a.club || "").toLowerCase().includes(q)) {
+        if (
+          !a.name.toLowerCase().includes(q) &&
+          !(a.club || "").toLowerCase().includes(q) &&
+          !(a.school || "").toLowerCase().includes(q) &&
+          !(a.athleteClass || a.className || "").toLowerCase().includes(q)
+        ) {
           return false;
         }
       }
@@ -361,7 +370,13 @@ export default function AthletesPage() {
       toast.error("Tên mới chưa khác tên CLB hiện tại.");
       return;
     }
-    if (uniqueClubs.some((club) => normalizeClubName(club) === normalizeClubName(newClubName))) {
+    const isOrphanSource = orphanClubsInResults.some(
+      (club) => normalizeClubName(club) === normalizeClubName(oldClubName),
+    );
+    const targetExistsInRoster = uniqueClubs.some(
+      (club) => normalizeClubName(club) === normalizeClubName(newClubName),
+    );
+    if (!isOrphanSource && targetExistsInRoster) {
       toast.error("Tên CLB mới đã tồn tại. Hãy dùng tên khác để tránh gộp dữ liệu ngoài ý muốn.");
       return;
     }
@@ -372,19 +387,27 @@ export default function AthletesPage() {
     setShowRenameClubModal(false);
     setConfirmDialog({
       open: true,
-      title: "Xác nhận đổi tên CLB",
-      message: `Đổi “${oldClubName}” thành “${newClubName}” cho ${athleteCount} VĐV? Tên CLB trong bảng đấu, kết quả, lệ phí và thông tin đoàn cũng được cập nhật.`,
+      title: isOrphanSource ? "Xác nhận gộp tên CLB cũ" : "Xác nhận đổi tên CLB",
+      message: isOrphanSource
+        ? `Gộp tên cũ “${oldClubName}” (còn sót trong bảng đấu, kết quả hoặc lệ phí) về “${newClubName}”?`
+        : `Đổi “${oldClubName}” thành “${newClubName}” cho ${athleteCount} VĐV? Tên CLB trong bảng đấu, kết quả, lệ phí và thông tin đoàn cũng được cập nhật.`,
       type: "warning",
       onConfirm: () => {
         dispatch({
           type: ACTIONS.RENAME_CLUB,
           payload: { tournamentId: tournament.id, oldClubName, newClubName },
         });
-        setFilterClub(newClubName);
+        if (uniqueClubs.some((club) => normalizeClubName(club) === normalizeClubName(newClubName))) {
+          setFilterClub(newClubName);
+        }
         setRenameClubSource("");
         setRenameClubTarget("");
         setConfirmDialog((current) => ({ ...current, open: false }));
-        toast.success(`Đã đổi tên CLB thành “${newClubName}”.`);
+        toast.success(
+          isOrphanSource
+            ? `Đã gộp “${oldClubName}” về “${newClubName}”.`
+            : `Đã đổi tên CLB thành “${newClubName}”.`,
+        );
       },
     });
   };
@@ -488,7 +511,11 @@ export default function AthletesPage() {
         const athletesToImportMap = {}; // { categoryId: [athletes] }
 
         for (const submission of result.data) {
-          const data = submission.data;
+          const data =
+            typeof submission.data === "string"
+              ? JSON.parse(submission.data)
+              : submission.data;
+          if (!data) continue;
           const clubName = (data.clubName || data.coachName || "Chưa Rõ").trim();
 
           // 1. Merge Club Regs
@@ -623,6 +650,12 @@ export default function AthletesPage() {
       "Giới tính": a.gender === "male" ? "Nam" : a.gender === "female" ? "Nữ" : "",
       "Năm sinh": a.birthDate || a.birthYear || "",
       "Đơn vị / CLB": a.club || "",
+      ...(isSchoolTournament
+        ? {
+            "Trường": a.school || "",
+            "Lớp": a.athleteClass || a.className || "",
+          }
+        : {}),
       "Hạng mục (Nội dung)": a.categoryName,
       "Cân nặng": a.weight || "",
     }));
@@ -683,6 +716,7 @@ export default function AthletesPage() {
             <th>Giới tính</th>
             <th>Năm sinh</th>
             <th>Đơn vị / CLB</th>
+            ${isSchoolTournament ? "<th>Trường</th><th>Lớp</th>" : ""}
             <th>Hạng mục thi đấu</th>
             <th>Loại</th>
           </tr>
@@ -695,6 +729,7 @@ export default function AthletesPage() {
               <td style="text-align:center">${a.gender === "male" ? "Nam" : a.gender === "female" ? "Nữ" : ""}</td>
               <td style="text-align:center">${a.birthDate || a.birthYear || ""}</td>
               <td>${a.club || ""}</td>
+              ${isSchoolTournament ? `<td>${a.school || ""}</td><td style="text-align:center">${a.athleteClass || a.className || ""}</td>` : ""}
               <td>${a.categoryName}</td>
               <td style="text-align:center">${a.isTeam ? "Đồng đội" : "Cá nhân"}</td>
             </tr>
@@ -718,9 +753,17 @@ export default function AthletesPage() {
         td:nth-child(2) { width: 18%; }
         td:nth-child(3) { text-align: center; width: 8%; }
         td:nth-child(4) { text-align: center; width: 10%; }
+        ${isSchoolTournament ? `
+        td:nth-child(5) { width: 16%; }
+        td:nth-child(6) { width: 16%; }
+        td:nth-child(7) { text-align: center; width: 7%; }
+        td:nth-child(8) { width: 23%; }
+        td:nth-child(9) { text-align: center; width: 7%; }
+        ` : `
         td:nth-child(5) { width: 20%; }
         td:nth-child(6) { width: 30%; }
         td:nth-child(7) { text-align: center; width: 8%; }
+        `}
       </style>
       </head><body>${htmlContent}</body></html>`
     );
@@ -821,7 +864,7 @@ export default function AthletesPage() {
                 setRenameClubTarget("");
                 setShowRenameClubModal(true);
               }}
-              disabled={uniqueClubs.length === 0}
+              disabled={uniqueClubs.length === 0 && orphanClubsInResults.length === 0}
               title="Đổi tên CLB trên toàn bộ dữ liệu của giải"
               style={{ borderRadius: '8px' }}
             >
@@ -968,6 +1011,8 @@ export default function AthletesPage() {
                 <th>Tên VĐV</th>
                 <th>Giới/NămSinh</th>
                 <th>CLB</th>
+                {isSchoolTournament && <th>Trường</th>}
+                {isSchoolTournament && <th>Lớp</th>}
                 <th>Hạng mục</th>
                 <th className="actions-col">Thao tác</th>
               </tr>
@@ -975,7 +1020,7 @@ export default function AthletesPage() {
             <tbody>
               {filteredAthletes.length === 0 ? (
                 <tr>
-                  <td colSpan="6" style={{ textAlign: "center", padding: "40px 0", color: "#64748b" }}>
+                  <td colSpan={isSchoolTournament ? 8 : 6} style={{ textAlign: "center", padding: "40px 0", color: "#64748b" }}>
                     Không tìm thấy VĐV nào phù hợp!
                   </td>
                 </tr>
@@ -989,6 +1034,8 @@ export default function AthletesPage() {
                       {a.birthDate || a.birthYear ? `(${a.birthDate || a.birthYear})` : ""}
                     </td>
                     <td>{a.club || "—"}</td>
+                    {isSchoolTournament && <td>{a.school || "—"}</td>}
+                    {isSchoolTournament && <td>{a.athleteClass || a.className || "—"}</td>}
                     <td>
                       <span className="cat-badge">
                          {a.categoryName}
@@ -1096,17 +1143,30 @@ export default function AthletesPage() {
                 {uniqueClubs.map((club) => (
                   <option key={club} value={club}>{club}</option>
                 ))}
+                {orphanClubsInResults.length > 0 && (
+                  <optgroup label="Tên CLB cũ còn sót trong bảng đấu / kết quả">
+                    {orphanClubsInResults.map((club) => (
+                      <option key={`orphan:${club}`} value={club}>{club}</option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
             </div>
             <div className="form-group" style={{ marginTop: "14px" }}>
               <label>Tên CLB mới</label>
               <input
                 className="form-control"
+                list="rename-club-target-suggestions"
                 value={renameClubTarget}
                 onChange={(event) => setRenameClubTarget(event.target.value)}
-                placeholder="Nhập tên đơn vị / CLB mới"
+                placeholder="Nhập tên đơn vị / CLB mới (hoặc chọn tên chuẩn gợi ý)"
                 autoFocus
               />
+              <datalist id="rename-club-target-suggestions">
+                {uniqueClubs.map((club) => (
+                  <option key={club} value={club} />
+                ))}
+              </datalist>
             </div>
             <div className="modal-actions" style={{ marginTop: "20px" }}>
               <button
@@ -1248,6 +1308,7 @@ export default function AthletesPage() {
               onSubmit={handleSaveAthlete}
               onCancel={() => setEditingAthlete(null)}
               category={tournament.categories.find(c => c.id === editingAthlete.categoryId)}
+              isSchoolTournament={isSchoolTournament}
             />
           )}
         </Modal>

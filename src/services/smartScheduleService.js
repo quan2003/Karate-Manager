@@ -16,6 +16,20 @@ function getAgeRank(parsed) {
   return 999;
 }
 
+export function getCompetitionLevel(category) {
+  const explicit = String(category?.competitionLevel || category?.competition_level || "").trim().toLowerCase();
+  if (explicit === "advanced" || explicit === "grassroots") return explicit;
+  // Pool labels (Bảng A/B/C) are intentionally not part of this identity:
+  // they subdivide one event but never change its competition system.
+  const text = `${category?.name || ""} ${category?.ageGroup || ""} ${category?.level || ""}`
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  if (text.includes("nang cao")) return "advanced";
+  if (text.includes("phong trao")) return "grassroots";
+  return "unspecified";
+}
+
 /**
  * Duration Calculator: calculates remaining matches & real duration from bracket structure,
  * excluding BYE matches, suspended auxiliary matches, and already-completed matches.
@@ -296,8 +310,173 @@ export function computeTournamentFingerprint({ categories = [], customEvents = [
   return `${matCount}:${sessionConfig?.morningStart}:${sessionConfig?.afternoonEnd}:${catSig}::${evtSig}`;
 }
 
+export class SmartScheduleError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = "SmartScheduleError";
+    this.errorType = details.errorType || "SOLVER_ERROR";
+    this.httpStatus = details.httpStatus ?? null;
+    this.errorCode = details.errorCode || null;
+    this.endpoint = details.endpoint || null;
+    this.rawMessage = details.rawMessage || message;
+  }
+}
+
+export function classifyNetworkOrFetchError(err, endpoint) {
+  if (err instanceof SmartScheduleError) return err;
+  const msg = String(err?.message || err || "");
+  const lower = msg.toLowerCase();
+  if (err?.name === "AbortError" || lower.includes("aborted") || lower.includes("timeout")) {
+    return new SmartScheduleError(`Hết thời gian chờ kết nối tới ${endpoint}: ${msg}`, {
+      errorType: "TIMEOUT",
+      errorCode: "REQUEST_TIMEOUT",
+      endpoint,
+      rawMessage: msg,
+    });
+  }
+  if (
+    lower.includes("econnrefused") ||
+    lower.includes("connection refused") ||
+    lower.includes("err_connection_refused")
+  ) {
+    return new SmartScheduleError(
+      `Không kết nối được tới ${endpoint} (Connection refused — máy chủ chưa chạy hoặc sai cổng).`,
+      {
+        errorType: "CONNECTION_REFUSED",
+        errorCode: "ECONNREFUSED",
+        endpoint,
+        rawMessage: msg,
+      }
+    );
+  }
+  if (lower.includes("failed to fetch") || lower.includes("networkerror") || lower.includes("cors")) {
+    return new SmartScheduleError(
+      `Không thể gọi ${endpoint} (CORS hoặc máy chủ không phản hồi / chưa bật tại cổng đích).`,
+      {
+        errorType: "CORS_OR_NETWORK",
+        errorCode: "FETCH_FAILED",
+        endpoint,
+        rawMessage: msg,
+      }
+    );
+  }
+  return new SmartScheduleError(msg || `Lỗi kết nối tới ${endpoint}`, {
+    errorType: "NETWORK_ERROR",
+    errorCode: err?.code || "NETWORK_ERROR",
+    endpoint,
+    rawMessage: msg,
+  });
+}
+
+function classifyHttpError(status, data, endpoint) {
+  const serverMsg = data?.message || "";
+  const code = data?.errorCode || null;
+  if (status === 401 || status === 403) {
+    return new SmartScheduleError(
+      serverMsg || `Xác thực API thất bại (HTTP ${status}).`,
+      { errorType: "AUTH_FAILED", httpStatus: status, errorCode: code || "AUTH_FAILED", endpoint, rawMessage: serverMsg }
+    );
+  }
+  if (code === "UNSUPPORTED_ALGORITHM_VARIANT") {
+    return new SmartScheduleError(
+      serverMsg || "Biến thể thuật toán không được máy chủ hỗ trợ.",
+      { errorType: "UNSUPPORTED_ALGORITHM_VARIANT", httpStatus: status, errorCode: code, endpoint, rawMessage: serverMsg }
+    );
+  }
+  if (status === 400) {
+    return new SmartScheduleError(
+      serverMsg || `Yêu cầu không hợp lệ (HTTP 400).`,
+      { errorType: "INVALID_REQUEST", httpStatus: status, errorCode: code || "INVALID_REQUEST", endpoint, rawMessage: serverMsg }
+    );
+  }
+  if (code === "PYTHON_PROCESS_ERROR" || code === "PYTHON_UNAVAILABLE" || code === "ORTOOLS_UNAVAILABLE") {
+    return new SmartScheduleError(
+      serverMsg || `Lỗi tiến trình Python / OR-Tools (${code}).`,
+      { errorType: "PYTHON_PROCESS_ERROR", httpStatus: status, errorCode: code, endpoint, rawMessage: serverMsg }
+    );
+  }
+  if (code === "SOLVER_TIMEOUT" || status === 504) {
+    return new SmartScheduleError(
+      serverMsg || `Solver vượt quá thời gian xử lý (HTTP ${status}).`,
+      { errorType: "TIMEOUT", httpStatus: status, errorCode: code || "SOLVER_TIMEOUT", endpoint, rawMessage: serverMsg }
+    );
+  }
+  if (code === "RESPONSE_SCHEMA_MISMATCH") {
+    return new SmartScheduleError(
+      serverMsg || "Dữ liệu trả về từ solver không đúng định dạng JSON.",
+      { errorType: "RESPONSE_SCHEMA_MISMATCH", httpStatus: status, errorCode: code, endpoint, rawMessage: serverMsg }
+    );
+  }
+  return new SmartScheduleError(
+    serverMsg || `Lỗi máy chủ HTTP ${status}.`,
+    { errorType: "HTTP_ERROR", httpStatus: status, errorCode: code || `HTTP_${status}`, endpoint, rawMessage: serverMsg }
+  );
+}
+
 /**
- * Gọi Smart Schedule Pro Solver (Greedy -> CP-SAT -> Validator) trên VPS api.k-sport.net
+ * Kiểm tra kết nối và năng lực Research Server (Backend, Endpoint, Python, OR-Tools, Variants)
+ */
+export async function checkResearchServerHealth(serverUrl = "http://127.0.0.1:4000") {
+  const baseApiUrl = String(serverUrl || "http://127.0.0.1:4000").trim().replace(/\/+$/, "");
+  const endpoint = `${baseApiUrl}/api/smart-schedule/research-health`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  const startedAt = Date.now();
+  try {
+    const response = await fetch(endpoint, { method: "GET", signal: controller.signal });
+    const elapsedMs = Date.now() - startedAt;
+    const data = await response.json().catch(() => null);
+    if (!data || typeof data !== "object") {
+      return {
+        ok: false,
+        endpoint,
+        elapsedMs,
+        httpStatus: response.status,
+        errorType: "RESPONSE_SCHEMA_MISMATCH",
+        errorCode: "INVALID_HEALTH_JSON",
+        message: `Endpoint ${endpoint} trả về HTTP ${response.status} nhưng không phải JSON hợp lệ.`,
+      };
+    }
+    const ok = Boolean(response.ok && data.success && data.pythonAvailable && data.ortoolsAvailable && data.solverExists);
+    return {
+      ok,
+      endpoint,
+      elapsedMs,
+      httpStatus: response.status,
+      errorType: ok ? null : (data.errorCode || `HTTP_${response.status}`),
+      errorCode: data.errorCode || null,
+      pythonAvailable: Boolean(data.pythonAvailable),
+      pythonVersion: data.pythonVersion || null,
+      ortoolsAvailable: Boolean(data.ortoolsAvailable),
+      ortoolsVersion: data.ortoolsVersion || null,
+      solverExists: Boolean(data.solverExists),
+      supportedVariants: Array.isArray(data.supportedVariants) ? data.supportedVariants : [],
+      schemaVersion: data.schemaVersion || null,
+      maxTimeSeconds: data.maxTimeSeconds || null,
+      message: data.message || (ok ? "Máy chủ nghiên cứu sẵn sàng." : "Máy chủ nghiên cứu chưa sẵn sàng."),
+    };
+  } catch (err) {
+    const classified = classifyNetworkOrFetchError(err, endpoint);
+    return {
+      ok: false,
+      endpoint,
+      elapsedMs: Date.now() - startedAt,
+      httpStatus: null,
+      errorType: classified.errorType,
+      errorCode: classified.errorCode,
+      pythonAvailable: false,
+      ortoolsAvailable: false,
+      solverExists: false,
+      supportedVariants: [],
+      message: classified.message,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Gọi Smart Schedule Pro Solver (Greedy -> CP-SAT -> Validator) trên VPS api.k-sport.net hoặc Research Server local
  */
 export async function solveSmartSchedule({
   categories = [],
@@ -324,12 +503,18 @@ export async function solveSmartSchedule({
   categoryDurationOverrides = null,
   categoryDaySessionRules = null,
   absoluteLast = "preferred",
+  competitionLevelOrder = "advanced_before_grassroots",
+  dayAllocationMode = "balanced",
   requireCpSat = false,
   previewOnly = false,
   maxTimeSeconds = 30,
+  randomSeed = 0,
+  algorithmVariant = "hybrid_full",
+  researchMode = false,
+  serverUrlOverride = null,
   signal,
 }) {
-  const headers = await getCloudAuthHeaders();
+  const headers = await getCloudAuthHeaders().catch(() => ({}));
 
   const activeCategories = [];
   for (const cat of categories) {
@@ -391,6 +576,10 @@ export async function solveSmartSchedule({
       String(cat.ageGroup || "").toLowerCase().includes("tuyệt đối");
     const absOffset = absoluteLast === "preferred" && isAbsolute ? 100 : 0;
 
+    const competitionLevel = getCompetitionLevel(cat);
+    const levelPhase = competitionLevelOrder === "grassroots_before_advanced"
+      ? (competitionLevel === "grassroots" ? 0 : competitionLevel === "advanced" ? 2 : 1)
+      : (competitionLevel === "advanced" ? 0 : competitionLevel === "grassroots" ? 2 : 1);
     let phaseGroup = 0;
     let ageOrder = ageIdx;
     if (karateOrderMode === "kata_then_kumite") {
@@ -402,6 +591,8 @@ export async function solveSmartSchedule({
       phaseGroup = Math.max(0, ageBuckets.length - 1 - ageIdx) + absOffset;
       ageOrder = parsed.discipline === "kata" ? 0 : 1;
     }
+
+    phaseGroup += levelPhase * 1000;
 
     const daySessionRule = categoryDaySessionRules?.[cat.id] || null;
     const allowedDays = Array.isArray(daySessionRule?.allowedDays) && daySessionRule.allowedDays.length > 0
@@ -434,6 +625,7 @@ export async function solveSmartSchedule({
       ageOrder,
       intraAgeRank: getIntraAgeRank(parsed),
       priorityRank: index,
+      competitionLevel,
       allowedMats,
       preferredMats,
       allowedDays,
@@ -455,45 +647,98 @@ export async function solveSmartSchedule({
     }
   }
 
-  const response = await fetch(`${KSPORT_CLOUD_API_URL}/api/smart-schedule/solve`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...headers,
-    },
-    signal,
-    body: JSON.stringify({
-      categories: payloadCategories,
-      tournamentDays,
-      matCount,
-      sessionConfig,
-      customEvents: (customEvents || []).map((e) => ({
-        name: e.name || "Sự kiện cố định",
-        date: e.date || "",
-        time: e.time || "09:30",
-        duration: Number(e.duration) || 30,
-        mat: Number(e.mat) || 0,
-      })),
-      manualSchedule: Object.keys(manualSchedulePayload).length > 0 ? manualSchedulePayload : null,
-      minRestMinutes,
-      transitionMinutes,
-      kataMode,
-      intraAgeMode,
-      strictTargetEndTime: Boolean(strictTargetEndTime),
-      daySessionConfigs: daySessionConfigs || null,
-      matOperatingWindows: matOperatingWindows || null,
-      selectedStrategies: Array.isArray(selectedStrategies) && selectedStrategies.length > 0 ? selectedStrategies : null,
-      multiPlan,
-      requireCpSat,
-      previewOnly,
-      maxTimeSeconds,
-    }),
-  });
-
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok && !data?.requiresUpgrade) {
-    throw new Error(data?.message || `Không thể kết nối máy chủ xếp lịch K-SPORT (HTTP ${response.status}).`);
+  const baseApiUrl = serverUrlOverride ? String(serverUrlOverride).replace(/\/+$/, "") : KSPORT_CLOUD_API_URL;
+  const endpoint = `${baseApiUrl}/api/smart-schedule/solve`;
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...headers,
+      },
+      signal,
+      body: JSON.stringify({
+        categories: payloadCategories,
+        tournamentDays,
+        matCount,
+        sessionConfig,
+        customEvents: (customEvents || []).map((e) => ({
+          name: e.name || "Sự kiện cố định",
+          date: e.date || "",
+          time: e.time || "09:30",
+          duration: Number(e.duration) || 30,
+          mat: Number(e.mat) || 0,
+        })),
+        manualSchedule: Object.keys(manualSchedulePayload).length > 0 ? manualSchedulePayload : null,
+        minRestMinutes,
+        transitionMinutes,
+        kataMode,
+        intraAgeMode,
+        competitionLevelOrder,
+        dayAllocationMode,
+        strictTargetEndTime: Boolean(strictTargetEndTime),
+        daySessionConfigs: daySessionConfigs || null,
+        matOperatingWindows: matOperatingWindows || null,
+        selectedStrategies: Array.isArray(selectedStrategies) && selectedStrategies.length > 0 ? selectedStrategies : null,
+        multiPlan,
+        requireCpSat,
+        previewOnly,
+        maxTimeSeconds,
+        randomSeed,
+        algorithmVariant,
+        researchMode,
+      }),
+    });
+  } catch (err) {
+    throw classifyNetworkOrFetchError(err, endpoint);
   }
+
+  const rawText = await response.text().catch(() => "");
+  let data = null;
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    throw new SmartScheduleError(
+      `Máy chủ trả về phản hồi không phải JSON hợp lệ (HTTP ${response.status}).`,
+      {
+        errorType: "RESPONSE_SCHEMA_MISMATCH",
+        httpStatus: response.status,
+        errorCode: "INVALID_JSON",
+        endpoint,
+        rawMessage: rawText.slice(0, 300),
+      }
+    );
+  }
+
+  if (!data || typeof data !== "object") {
+    throw new SmartScheduleError(
+      `Phản hồi từ ${endpoint} không đúng schema đối tượng JSON (HTTP ${response.status}).`,
+      {
+        errorType: "RESPONSE_SCHEMA_MISMATCH",
+        httpStatus: response.status,
+        errorCode: "RESPONSE_SCHEMA_MISMATCH",
+        endpoint,
+      }
+    );
+  }
+
+  if (!response.ok && !data?.requiresUpgrade) {
+    throw classifyHttpError(response.status, data, endpoint);
+  }
+
+  if (data.success && !Array.isArray(data.plans)) {
+    throw new SmartScheduleError(
+      "Phản hồi thành công nhưng thiếu mảng `plans` (schema mismatch).",
+      {
+        errorType: "RESPONSE_SCHEMA_MISMATCH",
+        httpStatus: response.status,
+        errorCode: "MISSING_PLANS",
+        endpoint,
+      }
+    );
+  }
+
   return data;
 }
 
@@ -506,6 +751,13 @@ export function validateScheduleLocally({
   customEvents = [],
   durations = {},
   minRestMinutes = 15,
+  kataMode = "per_mat_kata_first",
+  competitionLevelOrder = "advanced_before_grassroots",
+  intraAgeMode = "preferred",
+  perMatRules = null,
+  scheduleConfig = {},
+  tournamentDays = [],
+  matCount = 0,
 }) {
   const catMap = new Map(categories.map((c) => [c.id, c]));
   const items = [];
@@ -560,6 +812,91 @@ export function validateScheduleLocally({
             issues.push(`Thiếu giờ nghỉ (<${minRestMinutes}p): "${a.cat.name}" & "${b.cat.name}".`);
           }
         }
+      }
+    }
+  }
+
+  // Mandatory Step 4 rules: a category may only be placed on a compatible mat.
+  // "preferred" is deliberately not checked here because it is a soft objective.
+  if (perMatRules && Object.keys(perMatRules).length > 0) {
+    const effectiveMatCount = Math.max(Number(matCount) || 0, ...items.map((item) => item.mat), 1);
+    for (const item of items) {
+      const allowedMats = resolveMatConstraints({
+        cat: item.cat,
+        parsed: parseKarateCategory(item.cat),
+        ageInfo: getCategoryAgeGroupInfo(item.cat),
+        matCount: effectiveMatCount,
+        perMatRules,
+        scheduleConfig,
+        tournamentDays,
+      }).allowedMats;
+      if (!allowedMats.includes(item.mat)) {
+        issues.push(`Thảm ${item.mat} không được phép cho "${item.cat.name}" theo quy tắc Bước 4.`);
+      }
+    }
+  }
+
+  const dateRank = new Map(
+    Array.from(new Set(items.map((item) => item.date || "__default__"))).sort().map((date, index) => [date, index])
+  );
+  const absoluteStart = (item) => (dateRank.get(item.date || "__default__") || 0) * 1440 + item.startMin;
+  const absoluteEnd = (item) => (dateRank.get(item.date || "__default__") || 0) * 1440 + item.endMin;
+
+  // Mandatory Step 5 rules.  These checks use the same global scope as the
+  // CP-SAT model, so Bảng A/B/C cannot silently bypass a selected rule.
+  if (kataMode === "global_kata_first") {
+    const kataEnds = items.filter((item) => parseKarateCategory(item.cat).discipline === "kata").map(absoluteEnd);
+    const kumiteStarts = items.filter((item) => parseKarateCategory(item.cat).discipline === "kumite").map(absoluteStart);
+    if (kataEnds.length && kumiteStarts.length && Math.max(...kataEnds) > Math.min(...kumiteStarts)) {
+      issues.push("Quy tắc bắt buộc Kata → Kumite toàn giải bị vi phạm.");
+    }
+  } else if (kataMode === "per_mat_kata_first") {
+    const byMatDay = new Map();
+    for (const item of items) {
+      const key = `${item.mat}|${item.date || "__default__"}`;
+      if (!byMatDay.has(key)) byMatDay.set(key, []);
+      byMatDay.get(key).push(item);
+    }
+    for (const [key, group] of byMatDay) {
+      const byLevel = new Map();
+      for (const item of group) {
+        const level = getCompetitionLevel(item.cat);
+        if (!byLevel.has(level)) byLevel.set(level, []);
+        byLevel.get(level).push(item);
+      }
+      for (const levelItems of byLevel.values()) {
+        const kataEnds = levelItems.filter((item) => parseKarateCategory(item.cat).discipline === "kata").map(absoluteEnd);
+        const kumiteStarts = levelItems.filter((item) => parseKarateCategory(item.cat).discipline === "kumite").map(absoluteStart);
+        if (kataEnds.length && kumiteStarts.length && Math.max(...kataEnds) > Math.min(...kumiteStarts)) {
+          issues.push(`Quy tắc bắt buộc Kata → Kumite bị vi phạm tại ${key.replace("|", ", ngày ")} trong cùng hệ thi đấu.`);
+        }
+      }
+    }
+  }
+
+  const advanced = items.filter((item) => getCompetitionLevel(item.cat) === "advanced");
+  const grassroots = items.filter((item) => getCompetitionLevel(item.cat) === "grassroots");
+  if (competitionLevelOrder === "advanced_before_grassroots" && advanced.length && grassroots.length &&
+      Math.max(...advanced.map(absoluteEnd)) > Math.min(...grassroots.map(absoluteStart))) {
+    issues.push("Quy tắc bắt buộc hệ nâng cao → hệ phong trào bị vi phạm (kể cả các Bảng A/B/C). ");
+  }
+  if (competitionLevelOrder === "grassroots_before_advanced" && advanced.length && grassroots.length &&
+      Math.max(...grassroots.map(absoluteEnd)) > Math.min(...advanced.map(absoluteStart))) {
+    issues.push("Quy tắc bắt buộc hệ phong trào → hệ nâng cao bị vi phạm (kể cả các Bảng A/B/C). ");
+  }
+
+  if (intraAgeMode === "required") {
+    const individualEnds = new Map();
+    const teamStarts = new Map();
+    for (const item of items) {
+      const parsed = parseKarateCategory(item.cat);
+      const key = `${parsed.discipline}|${getCompetitionLevel(item.cat)}`;
+      if (parsed.eventType === "individual") individualEnds.set(key, Math.max(individualEnds.get(key) || 0, absoluteEnd(item)));
+      if (parsed.eventType === "team") teamStarts.set(key, Math.min(teamStarts.get(key) ?? Infinity, absoluteStart(item)));
+    }
+    for (const [key, individualEnd] of individualEnds) {
+      if (teamStarts.has(key) && individualEnd > teamStarts.get(key)) {
+        issues.push("Quy tắc bắt buộc cá nhân → đồng đội bị vi phạm trong nhóm " + key + ".");
       }
     }
   }

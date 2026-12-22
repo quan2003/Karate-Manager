@@ -37,6 +37,17 @@ const numberOrUndefined = (value) => {
   return Number.isFinite(parsed) ? parsed : undefined;
 };
 
+const publicRankingPoints = (result, multiplier = 1) => {
+  const base = result === "Huy chương vàng" ? 100
+    : result === "Huy chương bạc" ? 70
+    : result === "Huy chương đồng" ? 50
+    : 0;
+  const safeMultiplier = Number.isFinite(Number(multiplier)) && Number(multiplier) > 0
+    ? Number(multiplier)
+    : 1;
+  return Math.round(base * safeMultiplier * 100) / 100;
+};
+
 const participantName = (participant) => text(participant?.name || participant?.teamName, 200);
 const participantClub = (participant) => text(participant?.club || participant?.unit, 200);
 const participantId = (participant) => text(participant?.athleteId || participant?.id, 300);
@@ -82,6 +93,15 @@ const normalizedLookupValue = (value) => text(value, 300)
 const publicClubIdentity = (value) => normalizedLookupValue(value)
   .replace(/^(xa|phuong|thi tran)\s+/i, "");
 
+const canonicalGender = (value) => {
+  const normalized = normalizedLookupValue(value);
+  if (normalized === "male" || normalized === "nam") return "male";
+  if (normalized === "female" || normalized === "nu") return "female";
+  return normalized;
+};
+
+const canonicalBirthYear = (value) => text(value, 50).match(/(?:19|20)\d{2}/)?.[0] || "";
+
 function athleteProfileIdentity(athlete, club) {
   const stableId = text(
     athlete?.profileId || athlete?.personId || athlete?.athleteId || athlete?.sourceAthleteId,
@@ -93,8 +113,8 @@ function athleteProfileIdentity(athlete, club) {
   // The public profile must still stay within one athlete, club and
   // tournament. Birth year/gender only strengthen the internal hash; neither
   // value is included in the public DTO.
-  const birthYear = text(athlete?.birthYear || athlete?.yearOfBirth || athlete?.birthDate, 50);
-  const gender = text(athlete?.gender || athlete?.sex, 30);
+  const birthYear = canonicalBirthYear(athlete?.birthYear || athlete?.yearOfBirth || athlete?.birthDate);
+  const gender = canonicalGender(athlete?.gender || athlete?.sex);
   return `registration:${normalizedLookupValue(participantName(athlete))}\u001f${publicClubIdentity(club)}\u001f${birthYear}\u001f${normalizedLookupValue(gender)}`;
 }
 
@@ -111,10 +131,19 @@ function buildPublicProfileIdentityResolver(tournament) {
       const club = publicClubIdentity(participantClub(athlete));
       if (!name || !club) continue;
       const key = `${name}\u001f${club}`;
-      if (!groups.has(key)) groups.set(key, { birthYears: new Set(), genders: new Set() });
+      if (!groups.has(key)) groups.set(key, {
+        registrations: 0,
+        birthYears: new Set(),
+        genders: new Set(),
+        hasTeamRegistration: false,
+        hasIndividualRegistration: false,
+      });
       const group = groups.get(key);
-      const birthYear = text(athlete?.birthYear || athlete?.yearOfBirth || athlete?.birthDate, 50);
-      const gender = normalizedLookupValue(athlete?.gender || athlete?.sex);
+      group.registrations += 1;
+      if (isTeamCategory(category)) group.hasTeamRegistration = true;
+      else group.hasIndividualRegistration = true;
+      const birthYear = canonicalBirthYear(athlete?.birthYear || athlete?.yearOfBirth || athlete?.birthDate);
+      const gender = canonicalGender(athlete?.gender || athlete?.sex);
       if (birthYear) group.birthYears.add(birthYear);
       if (gender) group.genders.add(gender);
     }
@@ -124,11 +153,18 @@ function buildPublicProfileIdentityResolver(tournament) {
     const name = normalizedLookupValue(participantName(athlete));
     const clubIdentity = publicClubIdentity(club);
     const group = groups.get(`${name}\u001f${clubIdentity}`);
-    if (name && clubIdentity && group && group.birthYears.size <= 1 && group.genders.size <= 1) {
-    const profileId = text(athlete?.profileId || athlete?.personId, 300);
-    if (profileId) return `source:${profileId}`;
-    return `person:${name}\u001f${clubIdentity}`;
+    // Desktop can assign a registration-specific profile ID to a team entry.
+    // When multiple entries have the same name/club and no conflicting birth
+    // year or gender, they are one public athlete across categories.
+    const compatibleBiographicalData = group && group.birthYears.size <= 1 && group.genders.size <= 1;
+    const pairedIndividualAndTeamRegistration = group?.hasTeamRegistration && group?.hasIndividualRegistration;
+    if (name && clubIdentity && group && group.registrations > 1 && (compatibleBiographicalData || pairedIndividualAndTeamRegistration)) {
+      return `person:${name}\u001f${clubIdentity}`;
     }
+    // A single-record profile keeps its durable ID, so correcting a display
+    // name does not alter its public URL.
+    const durableId = text(athlete?.profileId || athlete?.personId, 300);
+    if (durableId) return `source:${durableId}`;
     return athleteProfileIdentity(athlete, club);
   };
 }
@@ -214,7 +250,9 @@ function buildMedalLookup(summary, tournament) {
     ["bronze2", "bronze2Club", "Huy chương đồng", "third2"],
   ];
   for (const medal of Array.isArray(summary?.medalists) ? summary.medalists : []) {
-    if (!text(medal?.confirmedAt, 50)) continue;
+    // BTC standings intentionally follow the Desktop aggregate, including
+    // saved/bracket-computed medals that have not been publicly confirmed.
+    // Individual public athlete results remain confirmation-gated elsewhere.
     const category = text(medal?.categoryName, 300);
     const sourceCategory = (Array.isArray(tournament?.categories) ? tournament.categories : []).find((item) =>
       (medal?.categoryId && String(item?.id) === String(medal.categoryId)) ||
@@ -247,6 +285,245 @@ function completedCategoryNames(summary) {
   );
 }
 
+const publicNonNegativeInteger = (value) => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
+};
+
+const publicFeeSettings = (value) => ({
+  feeMode: ["per_athlete", "per_entry", "tiered_quantity"].includes(String(value?.feeMode))
+    ? value.feeMode
+    : "per_athlete",
+  individualFee: publicNonNegativeInteger(value?.individualFee),
+  teamFee: publicNonNegativeInteger(value?.teamFee),
+  enableSurcharge: value?.enableSurcharge === true,
+  surchargeFee: publicNonNegativeInteger(value?.surchargeFee),
+  quantityTierMethod: value?.quantityTierMethod === "flat" ? "flat" : "per_unit",
+  quantityTiers: (Array.isArray(value?.quantityTiers) ? value.quantityTiers : []).slice(0, 30).map((tier) => ({
+    min: Math.max(1, publicNonNegativeInteger(tier?.min)),
+    max: publicNonNegativeInteger(tier?.max) || null,
+    fee: publicNonNegativeInteger(tier?.fee),
+  })),
+});
+
+// Only operational aggregates are published for the BTC portal. Individual
+// gender, contacts and registration metadata remain inside the desktop backup.
+function publicOrganizerStatistics(summary = {}) {
+  const rows = (Array.isArray(summary?.delegationStatistics?.rows) ? summary.delegationStatistics.rows : [])
+    .slice(0, 5000)
+    .map((row) => ({
+      club: text(row?.club, 300),
+      teamLeaderCount: publicNonNegativeInteger(row?.teamLeaderCount),
+      coachCount: publicNonNegativeInteger(row?.coachCount),
+      maleCount: publicNonNegativeInteger(row?.maleCount),
+      femaleCount: publicNonNegativeInteger(row?.femaleCount),
+      athleteCount: publicNonNegativeInteger(row?.athleteCount),
+      totalEntries: publicNonNegativeInteger(row?.totalEntries),
+    }))
+    .filter((row) => row.club);
+  const delegationTotals = rows.reduce((sum, row) => ({
+    teamLeaderCount: sum.teamLeaderCount + row.teamLeaderCount,
+    coachCount: sum.coachCount + row.coachCount,
+    maleCount: sum.maleCount + row.maleCount,
+    femaleCount: sum.femaleCount + row.femaleCount,
+    athleteCount: sum.athleteCount + row.athleteCount,
+    totalEntries: sum.totalEntries + row.totalEntries,
+  }), { teamLeaderCount: 0, coachCount: 0, maleCount: 0, femaleCount: 0, athleteCount: 0, totalEntries: 0 });
+  const feeRows = (Array.isArray(summary?.feeStatistics?.rows) ? summary.feeStatistics.rows : [])
+    .slice(0, 5000)
+    .map((row) => ({
+      club: text(row?.club, 300),
+      feeMode: text(row?.feeMode, 40),
+      feeQuantity: publicNonNegativeInteger(row?.feeQuantity),
+      teamEntries: publicNonNegativeInteger(row?.teamEntries),
+      individualCount: publicNonNegativeInteger(row?.individualCount),
+      individualAthleteCount: publicNonNegativeInteger(row?.individualAthleteCount),
+      extraEventsForSurcharge: publicNonNegativeInteger(row?.extraEventsForSurcharge),
+      individualFeeTotal: publicNonNegativeInteger(row?.individualFeeTotal),
+      teamFeeTotal: publicNonNegativeInteger(row?.teamFeeTotal),
+      surchargeTotal: publicNonNegativeInteger(row?.surchargeTotal),
+      totalFee: publicNonNegativeInteger(row?.totalFee),
+      isPaid: row?.isPaid === true,
+    }))
+    .filter((row) => row.club);
+  const feeTotals = feeRows.reduce((sum, row) => ({
+    individualAthleteCount: sum.individualAthleteCount + row.individualAthleteCount,
+    individualCount: sum.individualCount + row.individualCount,
+    teamEntries: sum.teamEntries + row.teamEntries,
+    extraEventsForSurcharge: sum.extraEventsForSurcharge + row.extraEventsForSurcharge,
+    individualFeeTotal: sum.individualFeeTotal + row.individualFeeTotal,
+    teamFeeTotal: sum.teamFeeTotal + row.teamFeeTotal,
+    surchargeTotal: sum.surchargeTotal + row.surchargeTotal,
+    totalFee: sum.totalFee + row.totalFee,
+  }), { individualAthleteCount: 0, individualCount: 0, teamEntries: 0, extraEventsForSurcharge: 0, individualFeeTotal: 0, teamFeeTotal: 0, surchargeTotal: 0, totalFee: 0 });
+  return {
+    source: "desktop",
+    delegation: { rows, totals: delegationTotals },
+    fees: { settings: publicFeeSettings(summary?.feeStatistics?.settings), rows: feeRows, totals: feeTotals },
+  };
+}
+
+function medalResultForTally(category, tournament) {
+  const saved = tournament?.categoryResults?.[category?.id] || category?.results || {};
+  const fields = ["first", "second", "third1", "third2", "club1", "club2", "club3a", "club3b"];
+  const result = Object.fromEntries(fields.map((field) => [field, text(saved?.[field], 300)]));
+  if (result.first || result.second || result.third1 || result.third2) return result;
+
+  const matches = Array.isArray(category?.bracket?.matches) ? category.bracket.matches : [];
+  const final = matches.find((match) => match?.nextMatchId === null && match?.round > 0 && match?.winner);
+  if (!final) return result;
+  const loser = (match) => match?.winner?.id === match?.athlete1?.id ? match.athlete2
+    : match?.winner?.id === match?.athlete2?.id ? match.athlete1 : null;
+  const semiRound = Number(category?.bracket?.numRounds) - 1;
+  const bronzes = matches
+    .filter((match) => match?.round === semiRound && !match?.isBye)
+    .map(loser)
+    .filter(Boolean);
+  return {
+    first: text(final.winner?.name, 300),
+    club1: text(final.winner?.club, 300),
+    second: text(loser(final)?.name, 300),
+    club2: text(loser(final)?.club, 300),
+    third1: text(bronzes[0]?.name, 300),
+    club3a: text(bronzes[0]?.club, 300),
+    third2: text(bronzes[1]?.name, 300),
+    club3b: text(bronzes[1]?.club, 300),
+  };
+}
+
+// Medal standings are an event aggregate, not a sum of public athlete rows:
+// a team medal is one delegation medal even though it can be shown on several
+// member profiles.  The Desktop produces the canonical all-category standing
+// during cloud sync; filtered views are derived from the same confirmed medal
+// records and category metadata.
+function publicMedalTally(summary = {}, tournament = {}) {
+  const empty = () => ({ rows: [] });
+  const toRows = (items) => Object.values(items)
+    .sort((a, b) => b.gold - a.gold || b.silver - a.silver || b.bronze - a.bronze || a.club.localeCompare(b.club, "vi"))
+    .map((row) => ({ ...row, total: row.gold + row.silver + row.bronze }));
+  const canonicalClubKey = (club) => normalizedLookupValue(club)
+    .replace(/\btdtt\b/g, "the duc the thao")
+    .replace(/\bgdtc\b/g, "giao duc the chat")
+    .replace(/phan hieu/g, "phan vien")
+    .replace(/\btp\.?/g, "thanh pho")
+    .replace(/[–—,.;:/\\-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const normalize = (value) => text(value, 300)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .toLowerCase();
+  const categories = Array.isArray(tournament?.categories) ? tournament.categories : [];
+  const findCategory = (medal) => categories.find((category) =>
+    String(category?.id || "") === String(medal?.categoryId || "")
+    || text(category?.name || category?.eventName, 300) === text(medal?.categoryName, 300),
+  );
+  const buckets = {
+    "all:all": {}, "kata:all": {}, "kumite:all": {},
+    "all:male": {}, "all:female": {},
+    "kata:male": {}, "kata:female": {},
+    "kumite:male": {}, "kumite:female": {},
+  };
+  // Match the Desktop table: initialise every registered delegation before
+  // tallying medals, so a club with no medal remains visible with zeroes.
+  const clubNames = new Map();
+  const registerClubName = (club, preferCurrentName = false) => {
+    const name = text(club, 300);
+    const key = canonicalClubKey(name);
+    if (!name || !key) return;
+    // The currently synced Desktop roster owns the display spelling. The key
+    // is only for grouping old result snapshots, never for imposing a name
+    // from a different event.
+    if (preferCurrentName || !clubNames.has(key)) clubNames.set(key, name);
+  };
+  for (const row of Array.isArray(summary?.delegationStatistics?.rows) ? summary.delegationStatistics.rows : []) {
+    registerClubName(row?.club);
+  }
+  for (const category of categories) {
+    for (const athlete of Array.isArray(category?.athletes) ? category.athletes : []) {
+      // Athlete management is the current source of truth after BTC renames a
+      // club. Medal snapshots can still contain the old spelling.
+      registerClubName(participantClub(athlete), true);
+    }
+  }
+  const canonicalClubName = (club) => {
+    const key = canonicalClubKey(club);
+    return clubNames.get(key) || text(club, 300);
+  };
+  const add = (items, club, medal) => {
+    const name = canonicalClubName(club);
+    if (!name || !["gold", "silver", "bronze"].includes(medal)) return;
+    if (!items[name]) items[name] = { club: name, gold: 0, silver: 0, bronze: 0, total: 0 };
+    items[name][medal] += 1;
+  };
+  const initialiseClub = (items, club) => {
+    if (club && !items[club]) items[club] = { club, gold: 0, silver: 0, bronze: 0, total: 0 };
+  };
+  for (const items of Object.values(buckets)) {
+    for (const club of clubNames.values()) initialiseClub(items, club);
+  }
+  // Rebuild every category from the saved Desktop snapshot first. This also
+  // upgrades existing cloud records that were synced before medalists began
+  // including non-confirmed results.
+  const medalsByCategory = new Map();
+  let hasSavedCategoryResults = false;
+  for (const category of categories) {
+    const result = medalResultForTally(category, tournament);
+    if (!result.club1 && !result.club2 && !result.club3a && !result.club3b) continue;
+    hasSavedCategoryResults = true;
+    medalsByCategory.set(String(category?.id || category?.name || ""), {
+      categoryId: category?.id,
+      categoryName: category?.name || category?.eventName,
+      goldClub: result.club1,
+      silverClub: result.club2,
+      bronze1Club: result.club3a,
+      bronze2Club: result.club3b,
+      _category: category,
+    });
+  }
+  for (const medal of Array.isArray(summary?.medalists) ? summary.medalists : []) {
+    const key = String(medal?.categoryId || medal?.categoryName || "");
+    medalsByCategory.set(key, { ...medalsByCategory.get(key), ...medal });
+  }
+  for (const medal of medalsByCategory.values()) {
+    const category = medal?._category || findCategory(medal);
+    const categoryName = normalize(category?.name || category?.eventName || medal?.categoryName);
+    const type = normalize(category?.type) === "kata" || categoryName.includes("kata")
+      ? "kata"
+      : normalize(category?.type) === "kumite" || categoryName.includes("kumite") ? "kumite" : "all";
+    const sourceGender = normalize(category?.gender);
+    const gender = sourceGender === "female" || categoryName.includes(" nu") ? "female"
+      : sourceGender === "male" || categoryName.includes(" nam") ? "male" : "all";
+    const pairs = [["gold", medal?.goldClub], ["silver", medal?.silverClub], ["bronze", medal?.bronze1Club], ["bronze", medal?.bronze2Club]];
+    for (const [medalType, club] of pairs) {
+      add(buckets["all:all"], club, medalType);
+      if (type !== "all") add(buckets[`${type}:all`], club, medalType);
+      if (gender !== "all") add(buckets[`all:${gender}`], club, medalType);
+      if (type !== "all" && gender !== "all") add(buckets[`${type}:${gender}`], club, medalType);
+    }
+  }
+  const rebuiltRows = toRows(buckets["all:all"]);
+  // Older cloud snapshots may not include category records at all. Preserve
+  // their Desktop aggregate, while still canonicalising its club labels.
+  const legacyItems = {};
+  for (const row of Array.isArray(summary?.delegationRankings) ? summary.delegationRankings : []) {
+    const club = canonicalClubName(row?.club);
+    if (!club) continue;
+    initialiseClub(legacyItems, club);
+    legacyItems[club].gold += publicNonNegativeInteger(row?.gold);
+    legacyItems[club].silver += publicNonNegativeInteger(row?.silver);
+    legacyItems[club].bronze += publicNonNegativeInteger(row?.bronze);
+  }
+  for (const club of clubNames.values()) initialiseClub(legacyItems, club);
+  const legacyRows = toRows(legacyItems);
+  return {
+    ...empty(),
+    rows: hasSavedCategoryResults || legacyRows.length === 0 ? rebuiltRows : legacyRows,
+    byFilter: Object.fromEntries(Object.entries(buckets).map(([key, items]) => [key, toRows(items)])),
+  };
+}
+
 function hasCompletedStatus(value) {
   const normalized = text(value, 100)
     .normalize("NFD")
@@ -256,9 +533,26 @@ function hasCompletedStatus(value) {
   return ["finished", "completed", "closed", "done", "complete", "da thi dau xong", "hoan thanh", "da xong"].includes(normalized);
 }
 
+function publicAthleteIdForMatchParticipant(participant, category, resolveProfileIdentity) {
+  const sourceId = participantId(participant);
+  const categoryAthletes = Array.isArray(category?.athletes) ? category.athletes : [];
+  const registeredAthlete = categoryAthletes.find((athlete) =>
+    sourceId && (participantId(athlete) === sourceId || text(athlete?.id, 300) === sourceId),
+  ) || categoryAthletes.find((athlete) =>
+    sameLookupValue(participantName(athlete), participantName(participant)) &&
+    sameLookupValue(participantClub(athlete), participantClub(participant)),
+  );
+  if (!registeredAthlete) return "";
+  return publicId(
+    "athlete",
+    resolveProfileIdentity(registeredAthlete, participantClub(registeredAthlete)),
+  );
+}
+
 function buildMatches(tournament, event, summary) {
   const matches = [];
   const completedCategories = completedCategoryNames(summary);
+  const resolveProfileIdentity = buildPublicProfileIdentityResolver(tournament);
   for (const category of Array.isArray(tournament?.categories) ? tournament.categories : []) {
     const categoryName = text(category?.name || category?.eventName, 300);
     const categoryCompleted = hasCompletedStatus(category?.status) || completedCategories.has(categoryName);
@@ -289,6 +583,8 @@ function buildMatches(tournament, event, summary) {
         category: categoryName,
         red,
         blue,
+        redAthleteId: publicAthleteIdForMatchParticipant(match.athlete1, category, resolveProfileIdentity) || undefined,
+        blueAthleteId: publicAthleteIdForMatchParticipant(match.athlete2, category, resolveProfileIdentity) || undefined,
         state,
         eventSlug: event.slug,
         eventName: event.name,
@@ -369,6 +665,7 @@ function createPublicTournamentData({ tournamentId, tournamentName, startDate, e
   const medalLookup = buildMedalLookup(summary, tournament);
   const competitionStats = buildAthleteCompetitionStats(tournament);
   const resolveProfileIdentity = buildPublicProfileIdentityResolver(tournament);
+  const rankingMultiplier = summary?.rankingMultiplier;
   const athletes = [];
   const athleteKeys = new Set();
   const clubs = new Map();
@@ -379,13 +676,15 @@ function createPublicTournamentData({ tournamentId, tournamentName, startDate, e
       const club = participantClub(athlete);
       if (!name) continue;
       const sourceAthleteId = text(athlete?.athleteId || athlete?.id, 300);
-      const key = `${sourceAthleteId}\u001f${categoryName}`;
+      const clubIdentity = publicClubIdentity(club);
+      const profileIdentity = resolveProfileIdentity(athlete, club);
+      // A registration import can repeat the same athlete/category record.
+      // The public list and BTC totals must count that as one registration.
+      const key = `${profileIdentity}\u001f${categoryName}`;
       if (!athleteKeys.has(key)) {
         athleteKeys.add(key);
         const publicResult = medalLookup.get(`id:${sourceAthleteId}\u001f${categoryName}`);
-        const clubIdentity = publicClubIdentity(club);
-        const durableProfileId = text(athlete?.profileId || athlete?.personId, 300);
-        const athleteId = publicId("athlete", durableProfileId || resolveProfileIdentity(athlete, club));
+        const athleteId = publicId("athlete", profileIdentity);
         const countryCode = text(athlete?.country || athlete?.nationality || athlete?.nation, 4)
           .toUpperCase()
           .replace(/[^A-Z]/g, "");
@@ -411,8 +710,8 @@ function createPublicTournamentData({ tournamentId, tournamentName, startDate, e
           winRate: stats.totalMatches > 0 ? Math.round((stats.wins / stats.totalMatches) * 1000) / 10 : null,
           ...(publicResult ? { publicResult } : {}),
         });
+        if (club) clubs.set(club, (clubs.get(club) || 0) + 1);
       }
-      if (club) clubs.set(club, (clubs.get(club) || 0) + 1);
     }
   }
 
@@ -436,7 +735,7 @@ function createPublicTournamentData({ tournamentId, tournamentName, startDate, e
       },
       previousRank: null,
       rankDelta: null,
-      points: athlete.publicResult === "Huy chương vàng" ? 3 : athlete.publicResult === "Huy chương bạc" ? 2 : 1,
+      points: publicRankingPoints(athlete.publicResult, rankingMultiplier),
     }))
     .sort((a, b) => a.category.localeCompare(b.category, "vi") || b.points - a.points || a.name.localeCompare(b.name, "vi") || a.athleteId.localeCompare(b.athleteId));
 
@@ -464,7 +763,27 @@ function createPublicTournamentData({ tournamentId, tournamentName, startDate, e
       athleteCount,
     })),
     ranking,
+    statistics: { ...publicOrganizerStatistics(summary), medalTally: publicMedalTally(summary, tournament) },
   };
 }
 
-module.exports = { createPublicTournamentData, filterPublicRanking, publicId, slugify };
+function createPublicAthleteSourceMap({ tournamentId, backupData }) {
+  const tournament = tournamentFromBackup(backupData, tournamentId) || {};
+  const resolveProfileIdentity = buildPublicProfileIdentityResolver(tournament);
+  const entries = new Map();
+
+  for (const category of Array.isArray(tournament.categories) ? tournament.categories : []) {
+    for (const athlete of Array.isArray(category?.athletes) ? category.athletes : []) {
+      const sourceId = text(athlete?.id || athlete?.athleteId, 300);
+      const name = participantName(athlete);
+      if (!sourceId || !name) continue;
+      const club = participantClub(athlete);
+      const profileIdentity = resolveProfileIdentity(athlete, club);
+      entries.set(sourceId, publicId("athlete", profileIdentity));
+    }
+  }
+
+  return entries;
+}
+
+module.exports = { createPublicAthleteSourceMap, createPublicTournamentData, filterPublicRanking, publicId, slugify };

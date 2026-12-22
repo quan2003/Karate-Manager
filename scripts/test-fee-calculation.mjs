@@ -83,4 +83,48 @@ assert.equal(mixedIndividual.individualFeeTotal, 120_000, "Cá nhân hỗn hợp
 assert.equal(mixedIndividual.teamEntries, 0, "Cá nhân hỗn hợp không được tính là đội");
 assert.equal(mixedIndividual.totalFee, 120_000);
 
+const perEntry = calculateClubFeeSummary({
+  categories: [1, 2, 3].map((id) => ({ id: `per-entry-${id}`, athletes: [{ name: "VĐV", club: "CLB" }] })),
+  clubs: ["CLB"],
+  feeSettings: { feeMode: "per_entry", individualFee: 100_000 },
+})[0];
+assert.equal(perEntry.feeQuantity, 3, "Tính theo nội dung phải dùng số lượt đăng ký");
+assert.equal(perEntry.individualFeeTotal, 300_000);
+
+const tieredPerUnit = calculateClubFeeSummary({
+  categories: [1, 2, 3].map((id) => ({ id: `tiered-${id}`, athletes: [{ name: `VĐV ${id}`, club: "CLB" }] })),
+  clubs: ["CLB"],
+  feeSettings: {
+    feeMode: "tiered_quantity",
+    quantityTierMethod: "per_unit",
+    quantityTiers: [{ min: 1, max: 2, fee: 100_000 }, { min: 3, max: 0, fee: 80_000 }],
+  },
+})[0];
+assert.equal(tieredPerUnit.feeQuantity, 3);
+assert.equal(tieredPerUnit.individualFeeTotal, 240_000, "Bậc số lượng phải áp đúng đơn giá");
+
+const tieredFlat = calculateClubFeeSummary({
+  categories: [{ id: "tiered-flat", athletes: [{ name: "VĐV", club: "CLB" }] }],
+  clubs: ["CLB"],
+  feeSettings: {
+    feeMode: "tiered_quantity",
+    quantityTierMethod: "flat",
+    quantityTiers: [{ min: 1, max: 10, fee: 500_000 }],
+  },
+})[0];
+assert.equal(tieredFlat.individualFeeTotal, 500_000, "Bậc khoán phải chỉ tính một mức cho đoàn");
+
+const duplicateRegistration = calculateClubFeeSummary({
+  categories: [{ id: "kata", athletes: [
+    { name: "A", club: "CLB" },
+    { name: "A", club: "CLB" },
+    { name: "A", club: "CLB" },
+    { name: "B", club: "CLB" },
+  ] }],
+  clubs: ["CLB"],
+  feeSettings: { feeMode: "per_entry", individualFee: 150_000 },
+})[0];
+assert.equal(duplicateRegistration.individualCount, 2, "Dòng VĐV trùng trong cùng hạng mục chỉ là một lượt tính phí");
+assert.equal(duplicateRegistration.totalFee, 300_000);
+
 console.log("Fee calculation regression tests passed.");

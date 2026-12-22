@@ -125,6 +125,8 @@ export function parseExcelFile(file) {
         const identityHeader = startRow === 1 ? (jsonData[0] || []) : [];
         const athleteIdCol = findHeaderColumn(identityHeader, ["mã vđv k-sport", "ma vdv k-sport", "athlete id", "athleteid"]);
         const clubIdCol = findHeaderColumn(identityHeader, ["mã clb k-sport", "ma clb k-sport", "club id", "clubid"]);
+        const schoolCol = findHeaderColumn(identityHeader, ["trường", "truong", "school"]);
+        const classCol = findHeaderColumn(identityHeader, ["lớp", "lop", "class"]);
 
         const athletes = [];
         const errors = [];
@@ -150,14 +152,18 @@ export function parseExcelFile(file) {
           const club = String(row[3] || "").trim();
 
           if (hasEventCol) {
-            // Format: Name, Gender, BirthDate, Club, Event, Weight, Country, Team, TeamCode, Seed
-            eventName = String(row[4] || "").trim();
-            weight = row[5] ? parseFloat(row[5]) : null;
-            country = String(row[6] || "VN").trim().toUpperCase();
-            isTeam = parseBooleanValue(row[7]);
             const header = jsonData[0] || [];
+            const eventCol = findHeaderColumn(header, ["nội dung", "noi dung", "event"]);
+            const weightCol = findHeaderColumn(header, ["cân nặng", "can nang", "weight"]);
+            const countryCol = findHeaderColumn(header, ["quốc gia", "quoc gia", "country"]);
+            const teamCol = findHeaderColumn(header, ["đồng đội", "dong doi", "team"]);
             const teamCodeCol = findHeaderColumn(header, ["mã đội", "ma doi", "team code", "teamcode"]);
             const seedCol = findHeaderColumn(header, ["hạt giống", "hat giong", "seed"]);
+            eventName = String(row[eventCol >= 0 ? eventCol : 4] || "").trim();
+            const rawWeight = row[weightCol >= 0 ? weightCol : 5];
+            weight = rawWeight ? parseFloat(rawWeight) : null;
+            country = String(row[countryCol >= 0 ? countryCol : 6] || "VN").trim().toUpperCase();
+            isTeam = parseBooleanValue(row[teamCol >= 0 ? teamCol : 7]);
             teamCode = teamCodeCol >= 0 ? String(row[teamCodeCol] ?? "").trim() : "";
             seed = parseInt(row[seedCol >= 0 ? seedCol : 8]) || null;
           } else {
@@ -192,6 +198,8 @@ export function parseExcelFile(file) {
             birthDate,
             birthYear,
             club,
+            school: schoolCol >= 0 && row[schoolCol] ? String(row[schoolCol]).trim() : "",
+            athleteClass: classCol >= 0 && row[classCol] ? String(row[classCol]).trim() : "",
             eventName,
             weight: weight && !isNaN(weight) ? weight : null,
             country,
@@ -267,6 +275,8 @@ export function parseCoachExcelFile(file) {
                       birthDate: a.birthDate || null,
                       birthYear: a.birthYear || null,
                       club: String(a.club || parsed.clubName || "").trim(),
+                      school: String(a.school || "").trim(),
+                      athleteClass: String(a.athleteClass || a.className || "").trim(),
                       eventName: String(a.eventName || "").trim(),
                       weight: a.weight || null,
                       isTeam: !!a.isTeam,
@@ -341,7 +351,7 @@ export function parseCoachExcelFile(file) {
           if (!row || !row[0]) continue;
 
           // Skip if first col is just a number (STT) and no name in second col
-          let nameCol, genderCol, birthCol, clubCol, eventCol, weightCol, seedCol, teamCol, teamCodeCol;
+          let nameCol, genderCol, birthCol, clubCol, eventCol, weightCol, seedCol, teamCol, teamCodeCol, schoolCol = -1, classCol = -1;
 
           // Detect if col 0 is STT (number) → data starts from col 1
           const firstVal = row[0];
@@ -379,6 +389,8 @@ export function parseCoachExcelFile(file) {
             const dynamicSeedCol = findHeaderColumn(header, ["hạt giống", "hat giong", "seed"]);
             const dynamicTeamCol = findHeaderColumn(header, ["đồng đội", "dong doi", "team"]);
             const dynamicTeamCodeCol = findHeaderColumn(header, ["mã đội", "ma doi", "team code", "teamcode"]);
+            const dynamicSchoolCol = findHeaderColumn(header, ["trường", "truong", "school"]);
+            const dynamicClassCol = findHeaderColumn(header, ["lớp", "lop", "class"]);
 
             if (dynamicNameCol >= 0) nameCol = dynamicNameCol;
             if (dynamicGenderCol >= 0) genderCol = dynamicGenderCol;
@@ -389,6 +401,8 @@ export function parseCoachExcelFile(file) {
             if (dynamicSeedCol >= 0) seedCol = dynamicSeedCol;
             if (dynamicTeamCol >= 0) teamCol = dynamicTeamCol;
             if (dynamicTeamCodeCol >= 0) teamCodeCol = dynamicTeamCodeCol;
+            if (dynamicSchoolCol >= 0) schoolCol = dynamicSchoolCol;
+            if (dynamicClassCol >= 0) classCol = dynamicClassCol;
           }
 
           const name = String(row[nameCol] || "").trim();
@@ -398,6 +412,8 @@ export function parseCoachExcelFile(file) {
           const birthDate = parseDateValue(row[birthCol]);
           const birthYear = parseBirthYearValue(row[birthCol]);
           const athleteClub = String(row[clubCol] || clubName || "").trim();
+          const school = schoolCol >= 0 ? String(row[schoolCol] || "").trim() : "";
+          const athleteClass = classCol >= 0 ? String(row[classCol] || "").trim() : "";
           const eventName = String(row[eventCol] || "").trim();
           const weight = row[weightCol] ? parseFloat(row[weightCol]) : null;
           const seed = parseInt(row[seedCol]) || null;
@@ -410,6 +426,8 @@ export function parseCoachExcelFile(file) {
             birthDate,
             birthYear,
             club: athleteClub,
+            school,
+            athleteClass,
             eventName,
             weight: weight && !isNaN(weight) ? weight : null,
             isTeam,
@@ -463,15 +481,18 @@ function formatDateForExcel(dateStr) {
 export function exportAthletesToExcel(
   athletes,
   filename = "danh_sach_vdv.xlsx",
-  category = null
+  category = null,
+  options = {}
 ) {
   const isKumite = category?.type === "kumite";
+  const includeSchoolFields = Boolean(options?.isSchoolTournament) || athletes.some((a) => a.school || a.athleteClass || a.className);
 
   const headers = [
     "Tên VĐV",
     "Giới tính",
     "Ngày sinh",
     "Đơn vị/CLB",
+    ...(includeSchoolFields ? ["Trường", "Lớp"] : []),
     "Nội dung thi đấu",
     "Cân nặng (kg)",
     "Quốc gia",
@@ -489,6 +510,7 @@ export function exportAthletesToExcel(
       a.gender === "female" ? "Nữ" : "Nam",
       formatDateForExcel(a.birthDate),
       a.club || "",
+      ...(includeSchoolFields ? [a.school || "", a.athleteClass || a.className || ""] : []),
       a.eventName || category?.name || "",
       a.weight || "",
       a.country || "VN",
@@ -509,6 +531,7 @@ export function exportAthletesToExcel(
     { wch: 10 }, // Gender
     { wch: 12 }, // BirthDate
     { wch: 20 }, // Club
+    ...(includeSchoolFields ? [{ wch: 24 }, { wch: 12 }] : []),
     { wch: 25 }, // Event
     { wch: 12 }, // Weight
     { wch: 10 }, // Country
@@ -523,7 +546,8 @@ export function exportAthletesToExcel(
   XLSX.writeFile(workbook, filename);
 }
 
-export function generateTemplateExcel(category = null) {
+export function generateTemplateExcel(category = null, options = {}) {
+  const includeSchoolFields = Boolean(options?.isSchoolTournament);
   const isKumite = category?.type === "kumite";
   const sheetName = isKumite ? "Mẫu VĐV Kumite" : "Mẫu nhập VĐV";
   const categoryName = category?.name || "";
@@ -539,6 +563,7 @@ export function generateTemplateExcel(category = null) {
     "Đồng đội (Có/Không)",
     "Mã đội",
     "Hạt giống",
+    ...(includeSchoolFields ? ["Trường", "Lớp"] : []),
   ];
 
   const sampleData = isKumite
@@ -627,6 +652,7 @@ export function generateTemplateExcel(category = null) {
     { wch: 18 },
     { wch: 12 },
     { wch: 10 },
+    ...(includeSchoolFields ? [{ wch: 24 }, { wch: 12 }] : []),
   ];
   worksheet["!cols"] = colWidths;
 

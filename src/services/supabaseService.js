@@ -221,6 +221,7 @@ export async function publishTournament(tournament, startTime = null, endTime = 
       date: tournament.date,
       startTime: startTime,
       endTime: endTime,
+      isSchoolTournament: Boolean(tournament.isSchoolTournament),
       events: (tournament.categories || []).map(cat => ({
         id: cat.id,
         name: cat.name,
@@ -233,7 +234,7 @@ export async function publishTournament(tournament, startTime = null, endTime = 
       publishedAt: new Date().toISOString()
     };
 
-    const { error } = await supabase
+    const { data: upsertedRow, error } = await supabase
       .from('tournaments_config')
       .upsert({
         id: tournament.id,
@@ -242,9 +243,17 @@ export async function publishTournament(tournament, startTime = null, endTime = 
         updated_at: new Date().toISOString()
       }, {
         onConflict: 'id'
-      });
+      })
+      .select('id')
+      .maybeSingle();
 
     if (error) throw error;
+    if (!upsertedRow) {
+      return {
+        success: false,
+        message: "Cloud không xác nhận đã cập nhật cấu hình giải (có thể RLS đang chặn UPDATE trên tournaments_config)."
+      };
+    }
     return { success: true, slug: slug };
   } catch (error) {
     console.error('Supabase publish error:', error);
@@ -305,6 +314,52 @@ export async function fetchTournamentBySlug(slug) {
  * @param {string} id 
  * @returns {Promise<Object>} - { success: boolean, data: Object, slug: string, message: string }
  */
+export async function syncPublishedTournamentMetadata(tournament) {
+  if (!tournament?.id) return { success: false };
+  if (SUPABASE_URL === "YOUR_SUPABASE_URL" || SUPABASE_ANON_KEY === "YOUR_SUPABASE_ANON_KEY") {
+    return { success: false };
+  }
+  try {
+    const { data: existing, error: fetchError } = await supabase
+      .from('tournaments_config')
+      .select('data')
+      .eq('id', tournament.id)
+      .single();
+    if (fetchError || !existing?.data) return { success: false };
+
+    const nextData = {
+      ...existing.data,
+      tournamentName: tournament.name || existing.data.tournamentName,
+      location: tournament.location ?? existing.data.location,
+      date: tournament.date ?? existing.data.date,
+      isSchoolTournament: Boolean(tournament.isSchoolTournament),
+      publishedAt: new Date().toISOString(),
+    };
+
+    const { data: updatedRow, error } = await supabase
+      .from('tournaments_config')
+      .update({
+        data: nextData,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', tournament.id)
+      .select('id')
+      .maybeSingle();
+    if (error) throw error;
+    if (!updatedRow) {
+      return {
+        success: false,
+        published: true,
+        message: "RLS đang chặn cập nhật bảng tournaments_config"
+      };
+    }
+    return { success: true, published: true };
+  } catch (error) {
+    console.warn('Supabase metadata sync skipped:', error?.message || error);
+    return { success: false, published: true, message: error?.message || "Lỗi không xác định" };
+  }
+}
+
 export async function fetchTournamentById(id) {
     try {
         const { data, error } = await supabase
@@ -329,5 +384,6 @@ export default {
   publishTournament,
   unpublishTournament,
   fetchTournamentBySlug,
-  fetchTournamentById
+  fetchTournamentById,
+  syncPublishedTournamentMetadata
 };

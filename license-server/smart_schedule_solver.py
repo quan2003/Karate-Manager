@@ -12,16 +12,59 @@ Modules:
   8. Independent Schedule Validator & Infeasibility Diagnoser
 """
 
+from datetime import datetime, timezone
 import json
 import math
+import os
+import platform
 import sys
 import time
+import unicodedata
+
+# The solver protocol is JSON/UTF-8.  This also keeps local Windows runs from
+# failing when a validation message contains Vietnamese text.
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except (AttributeError, OSError):
+    pass
 
 try:
+    import ortools
     from ortools.sat.python import cp_model
     HAS_ORTOOLS = True
+    ORTOOLS_VERSION = getattr(ortools, "__version__", None)
 except ImportError:
     HAS_ORTOOLS = False
+    ORTOOLS_VERSION = None
+
+
+def get_solver_environment(workers, random_seed, started_iso, finished_iso):
+    total_ram_mb = None
+    try:
+        if os.path.exists("/proc/meminfo"):
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        kb = int(line.split()[1])
+                        total_ram_mb = round(kb / 1024)
+                        break
+    except Exception:
+        total_ram_mb = None
+
+    return {
+        "solverVersion": "ksport-smart-schedule-solver-v3",
+        "pythonVersion": platform.python_version(),
+        "ortoolsVersion": ORTOOLS_VERSION,
+        "os": f"{platform.system()} {platform.release()}",
+        "architecture": platform.machine(),
+        "cpuModel": platform.processor() or None,
+        "cpuCount": os.cpu_count(),
+        "totalRamMb": total_ram_mb,
+        "searchWorkers": workers,
+        "randomSeed": random_seed,
+        "startedAtUtc": started_iso,
+        "finishedAtUtc": finished_iso,
+    }
 
 
 def time_to_min(t_str):
@@ -29,6 +72,30 @@ def time_to_min(t_str):
     h = int(parts[0]) if len(parts) > 0 and parts[0].isdigit() else 7
     m = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
     return h * 60 + m
+
+
+def normalize_competition_levels(categories):
+    """Keep the solver independent from UI payload quirks and split-pool labels.
+
+    A pool suffix such as "Bảng A" is deliberately ignored: it is a subdivision
+    of the same Karate event, not a different competition system.
+    """
+    for category in categories:
+        explicit = str(category.get("competitionLevel", "")).strip().lower()
+        if explicit in ("advanced", "grassroots"):
+            category["competitionLevel"] = explicit
+            continue
+        raw = f"{category.get('name', '')} {category.get('ageGroup', '')}"
+        text = "".join(
+            char for char in unicodedata.normalize("NFD", raw)
+            if unicodedata.category(char) != "Mn"
+        ).lower()
+        if "nang cao" in text:
+            category["competitionLevel"] = "advanced"
+        elif "phong trao" in text:
+            category["competitionLevel"] = "grassroots"
+        else:
+            category["competitionLevel"] = "unspecified"
 
 
 def min_to_time(mins):
@@ -241,7 +308,8 @@ def compute_lower_bounds(categories, mat_windows, mat_count, athlete_to_cats, mi
 
 def greedy_initial_schedule(
     categories, mat_windows, mat_count, conflicts, min_rest, transition_min,
-    kata_mode="per_mat_kata_first"
+    kata_mode="per_mat_kata_first", competition_level_order="advanced_before_grassroots",
+    intra_age_mode="preferred"
 ):
     assignments = {}
     mat_busy = {m: [] for m in range(1, mat_count + 1)}
@@ -275,6 +343,17 @@ def greedy_initial_schedule(
     ))
 
     global_kata_end = 0
+    advanced_end = max(
+        (assignment["endAbs"] for i, assignment in assignments.items()
+         if categories[i].get("competitionLevel") == "advanced"),
+        default=0,
+    )
+    grassroots_end = max(
+        (assignment["endAbs"] for i, assignment in assignments.items()
+         if categories[i].get("competitionLevel") == "grassroots"),
+        default=0,
+    )
+    individual_end_by_group = {}
 
     for idx in remaining:
         cat = categories[idx]
@@ -282,6 +361,7 @@ def greedy_initial_schedule(
         allowed = get_allowed_mats(cat, mat_count)
         preferred = set(get_preferred_mats(cat, allowed))
         is_kumite = (cat.get("discipline") == "kumite")
+        event_order_group = (cat.get("discipline"), cat.get("competitionLevel", "unspecified"))
 
         if kata_mode == "global_kata_first" and is_kumite:
             kata_ends = [a["endAbs"] for j, a in assignments.items() if not a.get("pinned") and categories[j].get("discipline") == "kata"]
@@ -310,10 +390,25 @@ def greedy_initial_schedule(
                     continue
 
                 min_s = w["startAbs"]
+                if competition_level_order == "advanced_before_grassroots" and cat.get("competitionLevel") == "grassroots":
+                    min_s = max(min_s, advanced_end)
+                elif competition_level_order == "grassroots_before_advanced" and cat.get("competitionLevel") == "advanced":
+                    min_s = max(min_s, grassroots_end)
+                if intra_age_mode == "required" and cat.get("eventType") == "team":
+                    min_s = max(min_s, individual_end_by_group.get(event_order_group, 0))
                 if kata_mode == "global_kata_first" and is_kumite:
                     min_s = max(min_s, global_kata_end)
                 elif kata_mode == "per_mat_kata_first" and is_kumite:
-                    mat_kata_ends = [a["endAbs"] for j, a in assignments.items() if a["mat"] == m and a["dayIndex"] == w["dayIndex"] and categories[j].get("discipline") == "kata"]
+                    # When the competition-system order is mandatory, Kata →
+                    # Kumite is a rule inside each system phase.  Requiring a
+                    # grassroots Kata to precede an advanced Kumite would
+                    # contradict the global advanced → grassroots barrier.
+                    mat_kata_ends = [
+                        a["endAbs"] for j, a in assignments.items()
+                        if a["mat"] == m and a["dayIndex"] == w["dayIndex"]
+                        and categories[j].get("discipline") == "kata"
+                        and categories[j].get("competitionLevel", "unspecified") == cat.get("competitionLevel", "unspecified")
+                    ]
                     if mat_kata_ends:
                         min_s = max(min_s, max(mat_kata_ends))
 
@@ -366,6 +461,12 @@ def greedy_initial_schedule(
                 "pinned": False,
             }
             mat_busy[m].append((s_abs, e_abs + transition_min, idx))
+            if cat.get("competitionLevel") == "advanced":
+                advanced_end = max(advanced_end, e_abs)
+            elif cat.get("competitionLevel") == "grassroots":
+                grassroots_end = max(grassroots_end, e_abs)
+            if cat.get("eventType") == "individual":
+                individual_end_by_group[event_order_group] = max(individual_end_by_group.get(event_order_group, 0), e_abs)
 
     return assignments
 
@@ -416,7 +517,12 @@ def diagnose_infeasibility(categories, mat_windows, mat_count, min_rest, transit
     return {"suspectedReasons": reasons[:6], "suggestions": list(dict.fromkeys(suggestions))[:5], "lowerBounds": lower_bounds}
 
 
-def validate_schedule(categories, assignments, mat_windows, blocked, mat_count, conflicts, min_rest, transition_min, target_end_min, manual_schedule_raw=None):
+def validate_schedule(
+    categories, assignments, mat_windows, blocked, mat_count, conflicts,
+    min_rest, transition_min, target_end_min, manual_schedule_raw=None,
+    competition_level_order="advanced_before_grassroots", intra_age_mode="preferred",
+    kata_mode="per_mat_kata_first"
+):
     n = len(categories)
     mat_overlaps = 0
     athlete_overlaps = 0
@@ -424,6 +530,9 @@ def validate_schedule(categories, assignments, mat_windows, blocked, mat_count, 
     blocked_violations = 0
     mat_rule_violations = 0
     pinned_violations = 0
+    competition_level_violations = 0
+    event_type_order_violations = 0
+    kata_order_violations = 0
     issues = []
 
     scheduled_count = len(assignments)
@@ -463,6 +572,57 @@ def validate_schedule(categories, assignments, mat_windows, blocked, mat_count, 
                 pinned_violations += 1
                 issues.append(f"{categories[i]['name']}: Bị thay đổi so với vị trí đã ghim.")
 
+    if kata_mode == "global_kata_first":
+        kata_ends = [a["endAbs"] for i, a in assignments.items() if categories[i].get("discipline") == "kata"]
+        kumite_starts = [a["startAbs"] for i, a in assignments.items() if categories[i].get("discipline") == "kumite"]
+        if kata_ends and kumite_starts and max(kata_ends) > min(kumite_starts):
+            kata_order_violations += 1
+            issues.append("Thứ tự Kata/Kumite bị vi phạm: Kumite bắt đầu khi Kata chưa hoàn tất.")
+    elif kata_mode == "per_mat_kata_first":
+        for m, items in by_mat.items():
+            by_day = {}
+            for start, end, index in items:
+                day_index = assignments[index]["dayIndex"]
+                by_day.setdefault(day_index, []).append((start, end, index))
+            for day_items in by_day.values():
+                by_level = {}
+                for item in day_items:
+                    by_level.setdefault(categories[item[2]].get("competitionLevel", "unspecified"), []).append(item)
+                for level_items in by_level.values():
+                    kata_ends = [end for _, end, index in level_items if categories[index].get("discipline") == "kata"]
+                    kumite_starts = [start for start, _, index in level_items if categories[index].get("discipline") == "kumite"]
+                    if kata_ends and kumite_starts and max(kata_ends) > min(kumite_starts):
+                        kata_order_violations += 1
+                        issues.append(f"Thứ tự Kata/Kumite bị vi phạm trên Thảm {m}: Kumite bắt đầu khi Kata cùng hệ chưa hoàn tất.")
+
+    if competition_level_order == "advanced_before_grassroots":
+        advanced_ends = [a["endAbs"] for i, a in assignments.items() if categories[i].get("competitionLevel") == "advanced"]
+        grassroots_starts = [a["startAbs"] for i, a in assignments.items() if categories[i].get("competitionLevel") == "grassroots"]
+        if advanced_ends and grassroots_starts and max(advanced_ends) > min(grassroots_starts):
+            competition_level_violations += 1
+            issues.append("Thứ tự hệ bị vi phạm: có nội dung phong trào bắt đầu khi hệ nâng cao chưa hoàn tất.")
+    elif competition_level_order == "grassroots_before_advanced":
+        grassroots_ends = [a["endAbs"] for i, a in assignments.items() if categories[i].get("competitionLevel") == "grassroots"]
+        advanced_starts = [a["startAbs"] for i, a in assignments.items() if categories[i].get("competitionLevel") == "advanced"]
+        if grassroots_ends and advanced_starts and max(grassroots_ends) > min(advanced_starts):
+            competition_level_violations += 1
+            issues.append("Thứ tự hệ bị vi phạm: có nội dung nâng cao bắt đầu khi hệ phong trào chưa hoàn tất.")
+
+    if intra_age_mode == "required":
+        group_individual_ends = {}
+        group_team_starts = {}
+        for i, a in assignments.items():
+            group = (categories[i].get("discipline"), categories[i].get("competitionLevel", "unspecified"))
+            if categories[i].get("eventType") == "individual":
+                group_individual_ends[group] = max(group_individual_ends.get(group, 0), a["endAbs"])
+            elif categories[i].get("eventType") == "team":
+                group_team_starts[group] = min(group_team_starts.get(group, a["startAbs"]), a["startAbs"])
+        for group, individual_end in group_individual_ends.items():
+            team_start = group_team_starts.get(group)
+            if team_start is not None and individual_end > team_start:
+                event_type_order_violations += 1
+                issues.append("Thứ tự nội dung bị vi phạm: đồng đội bắt đầu trước khi cá nhân hoàn tất.")
+
     for m, items in by_mat.items():
         items.sort()
         for k in range(len(items) - 1):
@@ -500,6 +660,7 @@ def validate_schedule(categories, assignments, mat_windows, blocked, mat_count, 
     overtime_minutes = 0
     sum_end_abs = sum(a["endAbs"] for a in assignments.values())
 
+    total_blocked_inside = 0
     for m in range(1, mat_count + 1):
         items = sorted(by_mat[m])
         work_min = sum(e - s for s, e, _ in items)
@@ -518,6 +679,7 @@ def validate_schedule(categories, assignments, mat_windows, blocked, mat_count, 
                 for d_idx in set(a["dayIndex"] for _, _, idx in items for a in [assignments[idx]])
                 for b in blocked.get((d_idx, m), [])
             )
+            total_blocked_inside += blocked_inside
             idle_m = max(0, span - work_min - blocked_inside)
             total_idle += idle_m
         else:
@@ -539,7 +701,10 @@ def validate_schedule(categories, assignments, mat_windows, blocked, mat_count, 
     workload_std_dev = round(math.sqrt(var_w), 1)
     completion_spread = (max(completion_times) - min(completion_times)) if len(completion_times) > 1 else 0
     age_dispersion = sum(max(0, len(ms) - 1) for ms in age_mats.values())
-    hard_violations = mat_overlaps + athlete_overlaps + blocked_violations + mat_rule_violations + pinned_violations + missing_count
+    hard_violations = (
+        mat_overlaps + athlete_overlaps + blocked_violations + mat_rule_violations + pinned_violations +
+        kata_order_violations + competition_level_violations + event_type_order_violations + missing_count
+    )
 
     return {
         "valid": hard_violations == 0,
@@ -558,6 +723,9 @@ def validate_schedule(categories, assignments, mat_windows, blocked, mat_count, 
         "blockedViolations": blocked_violations,
         "matRuleViolations": mat_rule_violations,
         "pinnedViolations": pinned_violations,
+        "kataOrderViolations": kata_order_violations,
+        "competitionLevelViolations": competition_level_violations,
+        "eventTypeOrderViolations": event_type_order_violations,
         "issues": issues[:20],
         "makespanAbs": max_end_abs,
         "makespanTime": min_to_time(max_end_abs % 1440) if max_end_abs > 0 else "—",
@@ -565,6 +733,8 @@ def validate_schedule(categories, assignments, mat_windows, blocked, mat_count, 
         "completionSpreadMinutes": completion_spread,
         "overtimeMinutes": overtime_minutes,
         "totalIdleMinutes": total_idle,
+        "totalBlockedMinutes": total_blocked_inside,
+        "totalTransitionMinutes": max(0, (scheduled_count - len([x for x in mat_loads if x["categoryCount"] > 0])) * transition_min),
         "workloadStdDevMinutes": workload_std_dev,
         "matLoads": mat_loads,
     }
@@ -623,7 +793,8 @@ def solve_cpsat_strategy(
     categories, mat_windows, mat_count, conflicts, min_rest, transition_min,
     greedy_sol, greedy_valid, kata_mode="per_mat_kata_first", intra_age_mode="preferred",
     strategy="balanced_time", max_seconds=10.0, target_end_min=960, workers=2,
-    manual_schedule_raw=None, days=None
+    manual_schedule_raw=None, days=None, random_seed=0, use_warmstart=True,
+    competition_level_order="advanced_before_grassroots", day_allocation_mode="balanced"
 ):
     n = len(categories)
     if n == 0:
@@ -654,6 +825,8 @@ def solve_cpsat_strategy(
     mat_intervals = {m: [] for m in range(1, mat_count + 1)}
     overtime_vars = []
     soft_penalties = []
+    day_load_terms = {day_idx: [] for day_idx in range(len(days or []))}
+    day_category_terms = {day_idx: [] for day_idx in range(len(days or []))}
 
     for i, cat in enumerate(categories):
         dur = max(5, int(cat.get("duration", 15)))
@@ -671,6 +844,9 @@ def solve_cpsat_strategy(
             mat_vars.append(m_v)
             iv = model.NewFixedSizeIntervalVar(g["startAbs"], dur_tr, f"pin_{i}")
             mat_intervals[g["mat"]].append(iv)
+            if g.get("dayIndex") in day_load_terms:
+                day_load_terms[g["dayIndex"]].append(dur)
+                day_category_terms[g["dayIndex"]].append(1)
             continue
 
         s_v = model.NewIntVar(min_abs, max_abs, f"s_{i}")
@@ -683,6 +859,7 @@ def solve_cpsat_strategy(
 
         wm_bools = []
         mat_to_wm_bools = {m: [] for m in allowed}
+        day_to_wm_bools = {}
         allowed_days = set(cat["allowedDays"]) if isinstance(cat.get("allowedDays"), list) and cat["allowedDays"] else None
         allowed_sessions = set(cat["allowedSessions"]) if isinstance(cat.get("allowedSessions"), list) and cat["allowedSessions"] else None
 
@@ -700,6 +877,7 @@ def solve_cpsat_strategy(
                 model.Add(e_v <= w["endAbs"]).OnlyEnforceIf(b)
                 wm_bools.append(b)
                 mat_to_wm_bools[m].append(b)
+                day_to_wm_bools.setdefault(w["dayIndex"], []).append(b)
                 if g:
                     in_seg = (g["mat"] == m and w["startAbs"] <= g["startAbs"] and g["endAbs"] <= w["endAbs"])
                     model.AddHint(b, 1 if in_seg else 0)
@@ -710,6 +888,11 @@ def solve_cpsat_strategy(
                 "diagnosis": diagnose_infeasibility(categories, mat_windows, mat_count, min_rest, transition_min),
             }
         model.AddExactlyOne(wm_bools)
+        for day_idx, day_bools in day_to_wm_bools.items():
+            on_day = model.NewBoolVar(f"day_{i}_{day_idx}")
+            model.Add(sum(day_bools) == on_day)
+            day_load_terms.setdefault(day_idx, []).append(on_day * dur)
+            day_category_terms.setdefault(day_idx, []).append(on_day)
 
         for m in allowed:
             mb = model.NewBoolVar(f"mat_{i}_{m}")
@@ -762,8 +945,10 @@ def solve_cpsat_strategy(
 
     # Karate Rule 5.1: Kata vs Kumite
     if kata_mode == "global_kata_first":
-        kata_ends = [end_vars[i] for i in range(n) if categories[i].get("discipline") == "kata" and not (greedy_valid and greedy_sol.get(i, {}).get("pinned"))]
-        kumite_starts = [start_vars[i] for i in range(n) if categories[i].get("discipline") == "kumite" and not (greedy_valid and greedy_sol.get(i, {}).get("pinned"))]
+        # Pinned slots remain part of a mandatory rule.  Excluding them made a
+        # contradictory manual pin look valid and could leak an invalid plan.
+        kata_ends = [end_vars[i] for i in range(n) if categories[i].get("discipline") == "kata"]
+        kumite_starts = [start_vars[i] for i in range(n) if categories[i].get("discipline") == "kumite"]
         if kata_ends and kumite_starts:
             kata_barrier = model.NewIntVar(min_abs, max_abs + 240, "kata_barrier")
             model.AddMaxEquality(kata_barrier, kata_ends)
@@ -771,10 +956,12 @@ def solve_cpsat_strategy(
                 model.Add(ks >= kata_barrier)
     elif kata_mode == "per_mat_kata_first":
         for i in range(n):
-            if categories[i].get("discipline") != "kata" or (greedy_valid and greedy_sol.get(i, {}).get("pinned")):
+            if categories[i].get("discipline") != "kata":
                 continue
             for j in range(n):
-                if categories[j].get("discipline") != "kumite" or (greedy_valid and greedy_sol.get(j, {}).get("pinned")):
+                if categories[j].get("discipline") != "kumite":
+                    continue
+                if categories[i].get("competitionLevel", "unspecified") != categories[j].get("competitionLevel", "unspecified"):
                     continue
                 common = set(get_allowed_mats(categories[i], mat_count)) & set(get_allowed_mats(categories[j], mat_count))
                 for m in common:
@@ -782,20 +969,60 @@ def solve_cpsat_strategy(
                     mj = mat_bool_map.get((j, m))
                     if mi is not None and mj is not None:
                         model.Add(end_vars[i] <= start_vars[j]).OnlyEnforceIf([mi, mj])
+                    elif mi is not None and greedy_sol.get(j, {}).get("pinned") and greedy_sol[j]["mat"] == m:
+                        model.Add(end_vars[i] <= start_vars[j]).OnlyEnforceIf(mi)
+                    elif mj is not None and greedy_sol.get(i, {}).get("pinned") and greedy_sol[i]["mat"] == m:
+                        model.Add(end_vars[i] <= start_vars[j]).OnlyEnforceIf(mj)
+                    elif (greedy_sol.get(i, {}).get("pinned") and greedy_sol.get(j, {}).get("pinned")
+                          and greedy_sol[i]["mat"] == m and greedy_sol[j]["mat"] == m):
+                        model.Add(end_vars[i] <= start_vars[j])
+
+    # Hard Constraint: all recognised advanced-system categories finish before
+    # any recognised grassroots-system category starts.  Unlabelled categories
+    # remain flexible so legacy tournaments do not become infeasible.
+    if competition_level_order == "advanced_before_grassroots":
+        advanced_ends = [end_vars[i] for i in range(n) if categories[i].get("competitionLevel") == "advanced"]
+        grassroots_starts = [start_vars[i] for i in range(n) if categories[i].get("competitionLevel") == "grassroots"]
+        if advanced_ends and grassroots_starts:
+            level_barrier = model.NewIntVar(min_abs, max_abs + 240, "advanced_level_barrier")
+            model.AddMaxEquality(level_barrier, advanced_ends)
+            for grassroots_start in grassroots_starts:
+                model.Add(grassroots_start >= level_barrier)
+    elif competition_level_order == "grassroots_before_advanced":
+        grassroots_ends = [end_vars[i] for i in range(n) if categories[i].get("competitionLevel") == "grassroots"]
+        advanced_starts = [start_vars[i] for i in range(n) if categories[i].get("competitionLevel") == "advanced"]
+        if grassroots_ends and advanced_starts:
+            level_barrier = model.NewIntVar(min_abs, max_abs + 240, "grassroots_level_barrier")
+            model.AddMaxEquality(level_barrier, grassroots_ends)
+            for advanced_start in advanced_starts:
+                model.Add(advanced_start >= level_barrier)
 
     # Intra-age required constraints (hard only when intra_age_mode == "required")
     if intra_age_mode == "required":
         for i in range(n):
-            if greedy_valid and greedy_sol.get(i, {}).get("pinned"):
-                continue
             ai = int(categories[i].get("ageOrder", 99))
             ri = int(categories[i].get("intraAgeRank", 99))
             di = categories[i].get("discipline")
             for j in range(n):
-                if i == j or (greedy_valid and greedy_sol.get(j, {}).get("pinned")):
+                if i == j:
                     continue
                 if ai == int(categories[j].get("ageOrder", 99)) and di == categories[j].get("discipline") and ri < int(categories[j].get("intraAgeRank", 99)):
                     model.Add(start_vars[i] <= start_vars[j])
+
+        # A team event must not begin until every individual event in the
+        # same discipline and competition system has finished.  This is a
+        # global barrier across mats (not merely a per-mat preference).
+        for i in range(n):
+            if categories[i].get("eventType") != "individual":
+                continue
+            for j in range(n):
+                if categories[j].get("eventType") != "team":
+                    continue
+                if categories[i].get("discipline") != categories[j].get("discipline"):
+                    continue
+                if categories[i].get("competitionLevel", "unspecified") != categories[j].get("competitionLevel", "unspecified"):
+                    continue
+                model.Add(end_vars[i] <= start_vars[j])
 
     # Linear O(N) Karate order & age preference (replaces O(N^2) age_inv booleans for fast propagation!)
     if strategy == "organization_priority" or intra_age_mode == "preferred":
@@ -844,9 +1071,36 @@ def solve_cpsat_strategy(
     completion_spread = model.NewIntVar(0, max_abs + 240, "completion_spread")
     model.Add(completion_spread == max_mat_end - min_mat_end)
 
+    day_load_vars = []
+    day_category_count_vars = []
+    for day_idx in range(len(days or [])):
+        day_load = model.NewIntVar(0, max_abs, f"day_load_{day_idx}")
+        model.Add(day_load == (sum(day_load_terms.get(day_idx, [])) if day_load_terms.get(day_idx) else 0))
+        day_load_vars.append(day_load)
+        day_category_count = model.NewIntVar(0, n, f"day_category_count_{day_idx}")
+        model.Add(day_category_count == (sum(day_category_terms.get(day_idx, [])) if day_category_terms.get(day_idx) else 0))
+        day_category_count_vars.append(day_category_count)
+    day_workload_spread = None
+    day_category_count_spread = None
+    if len(day_load_vars) > 1:
+        max_day_load = model.NewIntVar(0, max_abs, "max_day_load")
+        min_day_load = model.NewIntVar(0, max_abs, "min_day_load")
+        model.AddMaxEquality(max_day_load, day_load_vars)
+        model.AddMinEquality(min_day_load, day_load_vars)
+        day_workload_spread = model.NewIntVar(0, max_abs, "day_workload_spread")
+        model.Add(day_workload_spread == max_day_load - min_day_load)
+        max_day_category_count = model.NewIntVar(0, n, "max_day_category_count")
+        min_day_category_count = model.NewIntVar(0, n, "min_day_category_count")
+        model.AddMaxEquality(max_day_category_count, day_category_count_vars)
+        model.AddMinEquality(min_day_category_count, day_category_count_vars)
+        day_category_count_spread = model.NewIntVar(0, n, "day_category_count_spread")
+        model.Add(day_category_count_spread == max_day_category_count - min_day_category_count)
+
     # Sequential Lexicographic Optimization
     solver = cp_model.CpSolver()
     solver.parameters.num_search_workers = max(1, min(4, int(workers)))
+    if int(random_seed) != 0:
+        solver.parameters.random_seed = int(random_seed)
     status_map = {
         cp_model.OPTIMAL: "OPTIMAL",
         cp_model.FEASIBLE: "FEASIBLE",
@@ -930,7 +1184,9 @@ def solve_cpsat_strategy(
     model.Add(sum_ov <= int(solver.Value(sum_ov)))
 
     # Stage B: Makespan
-    st_b, st_b_str = run_stage("Stage 2: Makespan", "makespan", makespan, budget_b)
+    stage_b_name = "day_workload_spread*100000 + day_category_count_spread*1000 + makespan" if day_allocation_mode == "balanced" and day_workload_spread is not None else "makespan"
+    stage_b_expr = day_workload_spread * 100000 + day_category_count_spread * 1000 + makespan if day_allocation_mode == "balanced" and day_workload_spread is not None else makespan
+    st_b, st_b_str = run_stage("Stage 2: Phân bổ ngày & Makespan", stage_b_name, stage_b_expr, budget_b)
     if st_b in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         best_sol = extract_and_hint()
         model.Add(makespan <= int(solver.Value(makespan)))
@@ -954,7 +1210,7 @@ def solve_cpsat_strategy(
     # Stage C: Strategy Secondary
     if strategy == "balanced_time":
         sec_name = "completion_spread*1000 + sum(end_vars) + soft_penalties"
-        sec_expr = completion_spread * 1000 + sum(end_vars) + (sum(soft_penalties) if soft_penalties else 0)
+        sec_expr = completion_spread * 1000 + sum(end_vars) + (sum(soft_penalties) if soft_penalties else 0) + (day_workload_spread * 100000 + day_category_count_spread * 1000 if day_allocation_mode == "balanced" and day_workload_spread is not None else 0)
     elif strategy == "earliest_finish":
         sec_name = "sum(end_vars)*10 + completion_spread*100 + soft_penalties"
         sec_expr = sum(end_vars) * 10 + completion_spread * 100 + (sum(soft_penalties) if soft_penalties else 0)
@@ -1002,9 +1258,11 @@ def format_schedule_map(categories, assignments):
 
 def main():
     t0 = time.time()
+    started_iso = datetime.now(timezone.utc).isoformat()
     payload = json.loads(sys.stdin.read() or "{}")
 
     categories = payload.get("categories", [])
+    normalize_competition_levels(categories)
     days = payload.get("tournamentDays", [])
     mat_count = max(1, int(payload.get("matCount", 4)))
     session_cfg = payload.get("sessionConfig", {})
@@ -1015,6 +1273,8 @@ def main():
     max_seconds = float(payload.get("maxTimeSeconds", 30.0))
     kata_mode = payload.get("kataMode", "per_mat_kata_first")
     intra_age_mode = payload.get("intraAgeMode", "preferred")
+    competition_level_order = payload.get("competitionLevelOrder", "advanced_before_grassroots")
+    day_allocation_mode = payload.get("dayAllocationMode", "balanced")
     multi_plan = bool(payload.get("multiPlan", True))
     require_cpsat = bool(payload.get("requireCpSat", False))
     strict_target_end = bool(payload.get("strictTargetEndTime", False))
@@ -1022,6 +1282,18 @@ def main():
     mat_operating_windows = payload.get("matOperatingWindows") or None
     selected_strategies = payload.get("selectedStrategies") or None
     workers = int(payload.get("workers", 2))
+    random_seed = int(payload.get("randomSeed", 0))
+    raw_variant = str(payload.get("algorithmVariant", "hybrid_full") or "hybrid_full").strip()
+    algorithm_variant = "cpsat_warmstart" if raw_variant == "cpsat_with_warmstart" else raw_variant
+    supported_variants = ("greedy_only", "cpsat_no_warmstart", "cpsat_warmstart", "hybrid_full")
+    if algorithm_variant not in supported_variants:
+        print(json.dumps({
+            "success": False,
+            "errorCode": "UNSUPPORTED_ALGORITHM_VARIANT",
+            "solverStatus": "INVALID_VARIANT",
+            "message": f"Biến thể thuật toán không được hỗ trợ: {raw_variant}",
+        }, ensure_ascii=False))
+        return
 
     if not categories or not days:
         print(json.dumps({"success": False, "message": "Thiếu danh sách nội dung hoặc ngày thi đấu."}))
@@ -1067,15 +1339,19 @@ def main():
                     "pinned": bool(slot.get("pinned", False)),
                 }
         manual_validation = validate_schedule(
-            categories, manual_assigns, mat_windows, blocked, mat_count, conflicts, min_rest, transition_min, target_end_min, manual_schedule_raw
+            categories, manual_assigns, mat_windows, blocked, mat_count, conflicts, min_rest, transition_min, target_end_min,
+            manual_schedule_raw, competition_level_order, intra_age_mode, kata_mode
         )
 
     # Stage 1: Greedy Algorithm
     greedy_sol = greedy_initial_schedule(
-        categories, mat_windows, mat_count, conflicts, min_rest, transition_min, kata_mode=kata_mode
+        categories, mat_windows, mat_count, conflicts, min_rest, transition_min,
+        kata_mode=kata_mode, competition_level_order=competition_level_order,
+        intra_age_mode=intra_age_mode
     )
     greedy_validation = validate_schedule(
-        categories, greedy_sol, mat_windows, blocked, mat_count, conflicts, min_rest, transition_min, target_end_min, manual_schedule_raw
+        categories, greedy_sol, mat_windows, blocked, mat_count, conflicts, min_rest, transition_min, target_end_min,
+        manual_schedule_raw, competition_level_order, intra_age_mode, kata_mode
     )
 
     all_strategies = {
@@ -1104,15 +1380,18 @@ def main():
     primary_diagnosis = None
     per_plan_budget = max(2.5, max_seconds / len(strategies))
 
-    if HAS_ORTOOLS:
+    if HAS_ORTOOLS and algorithm_variant != "greedy_only":
+        use_ws = algorithm_variant in ("cpsat_warmstart", "hybrid_full")
+        allow_best_selector = (algorithm_variant == "hybrid_full")
         for strat_id, strat_title, strat_desc in strategies:
             res = solve_cpsat_strategy(
                 categories, mat_windows, mat_count, conflicts, min_rest, transition_min,
-                greedy_sol, greedy_validation["valid"], kata_mode=kata_mode, intra_age_mode=intra_age_mode,
+                greedy_sol, greedy_validation["valid"] and use_ws, kata_mode=kata_mode, intra_age_mode=intra_age_mode,
                 strategy=strat_id, max_seconds=per_plan_budget, target_end_min=target_end_min, workers=workers,
-                manual_schedule_raw=manual_schedule_raw, days=days
+                manual_schedule_raw=manual_schedule_raw, days=days, random_seed=random_seed, use_warmstart=use_ws,
+                competition_level_order=competition_level_order, day_allocation_mode=day_allocation_mode
             )
-            if strat_id == "balanced_time":
+            if strat_id == "balanced_time" or primary_status == "UNKNOWN":
                 primary_status = res["status"]
                 primary_diagnosis = res.get("diagnosis")
 
@@ -1125,15 +1404,16 @@ def main():
 
             if res["status"] in ("OPTIMAL", "FEASIBLE"):
                 cpsat_val = validate_schedule(
-                    categories, res["schedule"], mat_windows, blocked, mat_count, conflicts, min_rest, transition_min, target_end_min, manual_schedule_raw
+                    categories, res["schedule"], mat_windows, blocked, mat_count, conflicts, min_rest, transition_min, target_end_min,
+                    manual_schedule_raw, competition_level_order, intra_age_mode, kata_mode
                 )
                 if cpsat_val["valid"]:
                     chosen_sol = res["schedule"]
                     chosen_val = cpsat_val
                     chosen_engine = f"ortools-cp-sat ({res['status']})"
 
-            # Best Solution Selector: never return a dominated CP-SAT solution over valid Greedy!
-            if greedy_validation["valid"]:
+            # Best Solution Selector (Hybrid only): never return a dominated CP-SAT solution over valid Greedy!
+            if allow_best_selector and greedy_validation["valid"]:
                 if chosen_sol is None:
                     chosen_sol = greedy_sol
                     chosen_val = greedy_validation
@@ -1187,6 +1467,19 @@ def main():
                 "validation": greedy_validation,
             })
 
+    # Prefer a concrete validator finding over a generic infeasibility message.
+    # This is especially useful for conflicting pinned slots: the organizer can
+    # see exactly which mandatory Karate rule needs changing.
+    if not plans and not greedy_validation["valid"] and greedy_validation.get("issues"):
+        primary_diagnosis = {
+            "suspectedReasons": greedy_validation["issues"][:6],
+            "suggestions": [
+                "Điều chỉnh nội dung đã ghim hoặc chuyển quy tắc chuyên môn từ Bắt buộc sang Ưu tiên nếu phù hợp điều lệ.",
+                "Kiểm tra lại khung giờ, thảm được phép và các quy tắc Bước 4–5 đang áp dụng đồng thời.",
+            ],
+            "lowerBounds": lower_bounds,
+        }
+
     elapsed_ms = int((time.time() - t0) * 1000)
     used_fallback = not HAS_ORTOOLS
     print(json.dumps({
@@ -1198,6 +1491,7 @@ def main():
         "lowerBounds": lower_bounds,
         "diagnosis": primary_diagnosis,
         "elapsedMs": elapsed_ms,
+        "solverEnvironment": get_solver_environment(workers, random_seed, started_iso, datetime.now(timezone.utc).isoformat()),
         "plans": plans,
         "greedyBaseline": {
             "validation": greedy_validation,

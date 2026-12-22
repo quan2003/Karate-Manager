@@ -120,6 +120,10 @@ export function WizardStep5KarateRules({
   setIntraAgeMode,
   absoluteLast,
   setAbsoluteLast,
+  competitionLevelOrder,
+  setCompetitionLevelOrder,
+  dayAllocationMode,
+  setDayAllocationMode,
   keepPinned,
   setKeepPinned,
   tournamentDays,
@@ -160,10 +164,10 @@ export function WizardStep5KarateRules({
           </select>
         </label>
         <label style={{ fontSize: "11px", fontWeight: 700, display: "flex", flexDirection: "column", gap: "3px" }}>
-          <span>CN Nam → CN Nữ → ĐĐ Nam → ĐĐ Nữ <HelpTip title="Trình tự Nam/Nữ cùng tuổi" description="Quy định thứ tự thi đấu bên trong cùng 1 lứa tuổi." /></span>
+          <span>Cá nhân → Đồng đội <HelpTip title="Thứ tự Cá nhân / Đồng đội" description="Khi bắt buộc, mọi nội dung cá nhân của cùng môn và cùng hệ phải xong trước khi bắt đầu nội dung đồng đội." /></span>
           <select className="input" value={intraAgeMode} onChange={(e) => setIntraAgeMode(e.target.value)}>
+            <option value="required">Bắt buộc: Cá nhân xong → Đồng đội</option>
             <option value="preferred">Ưu tiên mềm</option>
-            <option value="required">Bắt buộc nghiêm ngặt</option>
             <option value="none">Không áp dụng</option>
           </select>
         </label>
@@ -174,6 +178,23 @@ export function WizardStep5KarateRules({
             <option value="none">Không ép thứ tự</option>
           </select>
         </label>
+        <label style={{ fontSize: "11px", fontWeight: 700, display: "flex", flexDirection: "column", gap: "3px" }}>
+          Thứ tự hệ thi đấu
+          <select className="input" value={competitionLevelOrder} onChange={(e) => setCompetitionLevelOrder(e.target.value)}>
+            <option value="advanced_before_grassroots">Bắt buộc: Hệ nâng cao xong → Hệ phong trào</option>
+            <option value="grassroots_before_advanced">Bắt buộc: Hệ phong trào xong → Hệ nâng cao</option>
+            <option value="flexible">Linh hoạt (không ép thứ tự hệ)</option>
+          </select>
+        </label>
+        {tournamentDays.length > 1 && (
+          <label style={{ fontSize: "11px", fontWeight: 700, display: "flex", flexDirection: "column", gap: "3px" }}>
+            Phân bổ giữa các ngày
+            <select className="input" value={dayAllocationMode} onChange={(e) => setDayAllocationMode(e.target.value)}>
+              <option value="balanced">Cân bằng thời lượng và số nội dung giữa các ngày</option>
+              <option value="earliest">Ưu tiên kết thúc giải sớm</option>
+            </select>
+          </label>
+        )}
         <div style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: "10px", fontSize: "12px", fontWeight: 600 }}>
           <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
             <input type="checkbox" checked={keepPinned} onChange={(e) => setKeepPinned(e.target.checked)} />
@@ -334,4 +355,3 @@ export function WizardStep6Strategy({
     </div>
   );
 }
-

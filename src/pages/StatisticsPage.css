@@ -191,6 +191,47 @@
   border-color: var(--color-primary);
 }
 
+.club-progress-filter-bar {
+  align-items: flex-end;
+}
+
+.club-progress-category-filter {
+  flex: 1 1 300px;
+}
+
+.club-progress-category-filter .filter-select {
+  width: 100%;
+  max-width: 520px;
+}
+
+.club-progress-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin: -4px 0 12px;
+}
+
+.club-progress-toggle {
+  min-height: 34px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-primary);
+  color: var(--color-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 650;
+  padding: 5px 9px;
+}
+
+.club-progress-toggle:hover { background: var(--color-bg-tertiary); }
+.club-progress-toggle:focus-visible { outline: 3px solid rgba(37, 99, 235, 0.32); outline-offset: 1px; }
+
+.club-progress-detail-row td {
+  background: var(--color-bg-tertiary);
+  color: var(--color-text-secondary);
+  font-size: 0.82rem;
+}
+
 .search-filter {
   flex: 1;
   min-width: 180px;

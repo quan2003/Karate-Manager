@@ -26,6 +26,13 @@ import "./StatisticsPage.css";
 import { getComputedCategoryResults, getSavedResultWarnings } from "../domain/bronzeIntegration.js";
 import AthleteCheckPanel from "../components/AthleteCheck/AthleteCheckPanel";
 import { isCategoryDrawEligible } from "../utils/drawEligibility";
+import { buildDelegationStatistics } from "../utils/delegationStatistics";
+import {
+  normalizeClubComparisonKey,
+  normalizeResultClubReferences,
+  resolveCanonicalClubName,
+} from "../utils/clubNameNormalization";
+import { mergeFeePaymentState, pullFeePaymentStateFromCloud } from "../services/cloudSyncService";
 
 const escapeHtml = (value = "") =>
   String(value)
@@ -34,6 +41,16 @@ const escapeHtml = (value = "") =>
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
+
+const DEFAULT_FEE_SETTINGS = {
+  feeMode: "per_athlete",
+  individualFee: 300000,
+  teamFee: 500000,
+  enableSurcharge: false,
+  surchargeFee: 150000,
+  quantityTierMethod: "per_unit",
+  quantityTiers: [],
+};
 
 export default function StatisticsPage() {
   const { id } = useParams();
@@ -44,7 +61,8 @@ export default function StatisticsPage() {
   const { activeHint, clearHint } = useOnboarding();
 
   const tournament = tournaments.find((t) => t.id === id);
-  const [activeTab, setActiveTab] = useState("overview"); // overview | results | medals | delegation | fees
+  const isSchoolTournament = Boolean(tournament?.isSchoolTournament);
+  const [activeTab, setActiveTab] = useState("overview"); // overview | results | medals | delegation | club-progress | fees
 
   // Tự động chuyển tab và cuộn tới phần được highlight khi có gợi ý (Re-enactment)
   useEffect(() => {
@@ -83,6 +101,10 @@ export default function StatisticsPage() {
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [exportBirthYear, setExportBirthYear] = useState(false);
   const [filterPrinted, setFilterPrinted] = useState("all"); // all | printed | unprinted
+  const [clubProgressDate, setClubProgressDate] = useState("all");
+  const [clubProgressSession, setClubProgressSession] = useState("all");
+  const [clubProgressCategory, setClubProgressCategory] = useState("all");
+  const [expandedClubProgress, setExpandedClubProgress] = useState(() => new Set());
   const [importPreview, setImportPreview] = useState(null); // { rows, fileName, mergedResults, stats }
   const [importMode, setImportMode] = useState("merge"); // 'merge' | 'overwrite'
   const [editingClubReg, setEditingClubReg] = useState(null); // club name being edited
@@ -91,18 +113,41 @@ export default function StatisticsPage() {
     teamLeader: "",
   });
   const [feeSettings, setFeeSettings] = useState(() => {
-    return (
-      tournament?.feeSettings || {
-        individualFee: 300000,
-        teamFee: 500000,
-        enableSurcharge: false,
-        surchargeFee: 150000,
-      }
-    );
+    return { ...DEFAULT_FEE_SETTINGS, ...(tournament?.feeSettings || {}) };
   });
   const [feePayments, setFeePayments] = useState(() => {
     return tournament?.feePayments || {};
   });
+  const [feePaymentUpdatedAt, setFeePaymentUpdatedAt] = useState(() => {
+    return tournament?.feePaymentUpdatedAt || {};
+  });
+  useEffect(() => {
+    setFeeSettings({ ...DEFAULT_FEE_SETTINGS, ...(tournament?.feeSettings || {}) });
+    setFeePayments(tournament?.feePayments || {});
+    setFeePaymentUpdatedAt(tournament?.feePaymentUpdatedAt || {});
+  }, [tournament?.id]);
+  useEffect(() => {
+    if (!tournament?.id) return undefined;
+    let active = true;
+    pullFeePaymentStateFromCloud(tournament.id).then((cloudState) => {
+      if (!active || Object.keys(cloudState.payments).length === 0) return;
+      const mergedState = mergeFeePaymentState(
+        tournament.feePayments,
+        tournament.feePaymentUpdatedAt,
+        cloudState.payments,
+        cloudState.updatedAt,
+      );
+      setFeePayments(mergedState.payments);
+      setFeePaymentUpdatedAt(mergedState.updatedAt);
+      dispatch({
+        type: ACTIONS.UPDATE_TOURNAMENT,
+        payload: { id: tournament.id, feePayments: mergedState.payments, feePaymentUpdatedAt: mergedState.updatedAt },
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [tournament?.id]);
   // States for checkbox selection in Delegation tab
   const [selectedDelegationCategories, setSelectedDelegationCategories] =
     useState(new Set());
@@ -253,15 +298,12 @@ export default function StatisticsPage() {
       cats = cats.filter((c) => getCategorySessionKey(c.id) === filterSession);
     }
     if (filterClub !== "all") {
-      const club = filterClub.trim().toLowerCase();
+      const clubKey = normalizeClubComparisonKey(filterClub);
       cats = cats.filter((c) => {
         const r = getCategoryResults(c.id);
         if (!r) return false;
-        return (
-          r.club1?.trim().toLowerCase() === club ||
-          r.club2?.trim().toLowerCase() === club ||
-          r.club3a?.trim().toLowerCase() === club ||
-          r.club3b?.trim().toLowerCase() === club
+        return [r.club1, r.club2, r.club3a, r.club3b].some(
+          (club) => normalizeClubComparisonKey(resolveTallyClubName(club)) === clubKey,
         );
       });
     }
@@ -315,6 +357,15 @@ export default function StatisticsPage() {
   const getAthleteIdentityKey = (athlete) =>
     `${(athlete.name || "").replace(/\s+/g, " ").trim().toLowerCase()}_${(athlete.club || "").trim().toLowerCase()}`;
 
+  const dedupeRegistrationEntries = (athletes) => {
+    const entries = new Map();
+    athletes.forEach((athlete) => {
+      const key = `${getAthleteIdentityKey(athlete)}_${athlete.categoryId || athlete.categoryName || ""}`;
+      if (!entries.has(key)) entries.set(key, athlete);
+    });
+    return [...entries.values()];
+  };
+
   const handleFeeSettingsChange = (field, value) => {
     const newSettings = { ...feeSettings, [field]: value };
     setFeeSettings(newSettings);
@@ -326,10 +377,12 @@ export default function StatisticsPage() {
 
   const handleTogglePayment = (clubName) => {
     const newPayments = { ...feePayments, [clubName]: !feePayments[clubName] };
+    const newUpdatedAt = { ...feePaymentUpdatedAt, [clubName]: Date.now() };
     setFeePayments(newPayments);
+    setFeePaymentUpdatedAt(newUpdatedAt);
     dispatch({
       type: ACTIONS.UPDATE_TOURNAMENT,
-      payload: { id: tournament.id, feePayments: newPayments },
+      payload: { id: tournament.id, feePayments: newPayments, feePaymentUpdatedAt: newUpdatedAt },
     });
   };
 
@@ -357,6 +410,16 @@ export default function StatisticsPage() {
   const handleFeeInputChange = (field, inputValue) => {
     const numericValue = Number(inputValue.replace(/\D/g, "")) || 0;
     handleFeeSettingsChange(field, numericValue);
+  };
+
+  const feeMode = feeSettings.feeMode || "per_athlete";
+  const quantityTiers = Array.isArray(feeSettings.quantityTiers) ? feeSettings.quantityTiers : [];
+
+  const updateQuantityTier = (index, field, value) => {
+    const next = quantityTiers.map((tier, tierIndex) =>
+      tierIndex === index ? { ...tier, [field]: Number(value.replace(/\D/g, "")) || 0 } : tier
+    );
+    handleFeeSettingsChange("quantityTiers", next);
   };
 
   const getClubs = () => {
@@ -525,14 +588,21 @@ export default function StatisticsPage() {
       }
     }
 
+    const canonicalClubs = getClubs();
+    const clubNameAliases = tournament?.clubNameAliases || {};
+    const normalizeResult = (result) =>
+      normalizeResultClubReferences(result, canonicalClubs, clubNameAliases);
+
     // Nếu không có saved và không có computed → null
     if (!saved && !computed) return null;
     // Nếu chỉ có 1 trong 2 → trả về cái có
-    if (!saved) return computed;
-    if (!computed) return saved;
+    if (!saved) return normalizeResult(computed);
+    if (!computed) return normalizeResult(saved);
 
-    const savedWarnings = getSavedResultWarnings(cat, saved);
-    if (savedWarnings.length) computed = { ...computed, _warnings: savedWarnings };
+    const normalizedSaved = normalizeResult(saved);
+    const normalizedComputed = normalizeResult(computed);
+    const savedWarnings = getSavedResultWarnings(cat, normalizedSaved);
+    if (savedWarnings.length) normalizedComputed._warnings = savedWarnings;
 
     // Merge: ưu tiên saved (nếu có giá trị), fallback sang computed
     const fields = [
@@ -548,9 +618,11 @@ export default function StatisticsPage() {
     const merged = { _fromBracket: false };
     fields.forEach((f) => {
       merged[f] =
-        saved[f] && saved[f].trim() !== "" ? saved[f] : computed[f] || "";
+        normalizedSaved[f] && normalizedSaved[f].trim() !== ""
+          ? normalizedSaved[f]
+          : normalizedComputed[f] || "";
     });
-    merged.awardTeams = saved.awardTeams || computed.awardTeams || null;
+    merged.awardTeams = normalizedSaved.awardTeams || normalizedComputed.awardTeams || null;
     return merged;
   };
 
@@ -648,6 +720,9 @@ export default function StatisticsPage() {
         confirmedAt,
         confirmedBy: "ADMIN",
         resultUpdatedAt: savedResult.resultUpdatedAt || confirmedAt,
+        // A BTC publication is the official result. Keep Secretary relay
+        // retries from replacing it until BTC explicitly unpublishes it.
+        _adminOverrideAt: confirmedAt,
       };
     });
     dispatch({ type: ACTIONS.UPDATE_TOURNAMENT, payload: { id: tournament.id, categoryResults } });
@@ -658,6 +733,7 @@ export default function StatisticsPage() {
     const saved = tournament.categoryResults?.[categoryId];
     if (!saved?.confirmedAt) return;
     if (!window.confirm("Bỏ công bố kết quả hạng mục này? Kết quả vẫn được giữ trong phần mềm nhưng sẽ không còn xuất hiện công khai sau khi đồng bộ.")) return;
+    const { _adminOverrideAt: _ignoredOverride, ...unpublishedResult } = saved;
     dispatch({
       type: ACTIONS.UPDATE_TOURNAMENT,
       payload: {
@@ -665,7 +741,7 @@ export default function StatisticsPage() {
         categoryResults: {
           ...(tournament.categoryResults || {}),
           [categoryId]: {
-            ...saved,
+            ...unpublishedResult,
             confirmedAt: null,
             confirmedBy: null,
             resultUpdatedAt: new Date().toISOString(),
@@ -834,7 +910,7 @@ export default function StatisticsPage() {
     );
     if (exactTeam) return exactTeam.members || [];
 
-    const clubKey = normalize(clubName || teamName);
+    const clubKey = normalize(resolveTallyClubName(clubName || teamName));
     return (cat.athletes || []).filter(
       (athlete) => normalize(athlete.club) === clubKey
     );
@@ -884,10 +960,11 @@ export default function StatisticsPage() {
   };
 
   // Helper: generate medal cell HTML for PDF
-  const getMedalCellHTML = (cat, name, club) => {
+  const getMedalCellHTML = (cat, result, position, name, club) => {
     if (!name) return "-";
-    const memberNames =
-      getTeamMemberNames(cat, name) || getTeamMemberNames(cat, club);
+    // Prefer the lineup snapshot saved when medals were assigned. Rebuilding
+    // today's teams can differ after a team name/code is edited.
+    const memberNames = getAwardedTeamMemberNames(cat, result, position, name, club);
     let html = `<strong>${name}</strong>`;
     if (club && club !== name) html += `<br/><small>${club}</small>`;
     if (memberNames)
@@ -910,13 +987,25 @@ export default function StatisticsPage() {
     const isTeamCat = isTeamCategoryMeta(cat);
 
     // Build member names for team categories
-    const getMemberList = (teamName, clubName = "") => {
+    const getMemberList = (position, teamName, clubName = "") => {
       if (!isTeamCat || !teamName) return "";
-      const members = getTeamMembers(cat, teamName, clubName);
+      const snapshot = result?.awardTeams?.[position]?.members;
+      const members = Array.isArray(snapshot) && snapshot.length > 0
+        ? snapshot
+        : getTeamMembers(cat, teamName, clubName);
       if (members.length === 0) return "";
       return `<div class="member-list">${members
         .map((m, i) => `${i + 1}. ${m.name}${m.isReserve ? " (Dự bị)" : ""}`)
         .join("<br/>")}</div>`;
+    };
+
+    const getSchoolClassLine = (athleteName, clubName = "") => {
+      if (!isSchoolTournament || isTeamCat || !athleteName) return "";
+      const found = (cat.athletes || []).find(
+        (a) => a.name === athleteName && (!clubName || a.club === clubName)
+      );
+      const parts = [found?.school, found?.athleteClass || found?.className].filter(Boolean);
+      return parts.length > 0 ? `<div class="club-name">${escapeHtml(parts.join(" - "))}</div>` : "";
     };
 
     printWindow.contentDocument.write(`<!DOCTYPE html><html><head>
@@ -1005,10 +1094,11 @@ export default function StatisticsPage() {
                   ? `<div class="club-name">${result.club1}</div>`
                   : ""
               }
+              ${getSchoolClassLine(result?.first, result?.club1)}
             </td>
             ${
               isTeamCat
-                ? `<td>${getMemberList(result?.first || result?.club1)}</td>`
+                ? `<td>${getMemberList("first", result?.first || result?.club1, result?.club1)}</td>`
                 : ""
             }
           </tr>
@@ -1022,10 +1112,11 @@ export default function StatisticsPage() {
                   ? `<div class="club-name">${result.club2}</div>`
                   : ""
               }
+              ${getSchoolClassLine(result?.second, result?.club2)}
             </td>
             ${
               isTeamCat
-                ? `<td>${getMemberList(result?.second || result?.club2)}</td>`
+                ? `<td>${getMemberList("second", result?.second || result?.club2, result?.club2)}</td>`
                 : ""
             }
           </tr>
@@ -1039,10 +1130,11 @@ export default function StatisticsPage() {
                   ? `<div class="club-name">${result.club3a}</div>`
                   : ""
               }
+              ${getSchoolClassLine(result?.third1, result?.club3a)}
             </td>
             ${
               isTeamCat
-                ? `<td>${getMemberList(result?.third1 || result?.club3a)}</td>`
+                ? `<td>${getMemberList("third1", result?.third1 || result?.club3a, result?.club3a)}</td>`
                 : ""
             }
           </tr>
@@ -1056,10 +1148,11 @@ export default function StatisticsPage() {
                   ? `<div class="club-name">${result.club3b}</div>`
                   : ""
               }
+              ${getSchoolClassLine(result?.third2, result?.club3b)}
             </td>
             ${
               isTeamCat
-                ? `<td>${getMemberList(result?.third2 || result?.club3b)}</td>`
+                ? `<td>${getMemberList("third2", result?.third2 || result?.club3b, result?.club3b)}</td>`
                 : ""
             }
           </tr>
@@ -1175,7 +1268,7 @@ export default function StatisticsPage() {
 
       const addResult = (clubName, medalType, athleteName, awardedTeam = null) => {
         if (!clubName) return;
-        const club = clubName.trim();
+        const club = resolveTallyClubName(clubName);
         if (!clubMap[club]) {
           clubMap[club] = [];
         }
@@ -2166,6 +2259,17 @@ export default function StatisticsPage() {
   };
 
   // ===== MEDAL TALLY (Bảng tổng sắp) =====
+  // Saved results from older Desktop builds can retain an old spelling after
+  // the roster club was renamed. Resolve only an unambiguous alias to one of
+  // the current roster clubs, so the live table, exports and printouts do not
+  // split a delegation while the data migration is being saved.
+  const resolveTallyClubName = (value) =>
+    resolveCanonicalClubName(
+      value,
+      getClubs(),
+      tournament?.clubNameAliases || {},
+    );
+
   const createMedalTallyMap = () => {
     const clubMap = {};
     getClubs().forEach((club) => {
@@ -2184,7 +2288,7 @@ export default function StatisticsPage() {
 
   const addMedalToTallyMap = (clubMap, clubName, type) => {
     if (!clubName) return;
-    const club = clubName.trim();
+    const club = resolveTallyClubName(clubName);
     if (!clubMap[club]) {
       clubMap[club] = {
         name: club,
@@ -2256,7 +2360,7 @@ export default function StatisticsPage() {
 
       const addMedal = (clubName, type) => {
         if (!clubName) return;
-        const club = clubName.trim();
+        const club = resolveTallyClubName(clubName);
         if (!clubMap[club]) {
           clubMap[club] = {
             name: club,
@@ -2575,10 +2679,10 @@ export default function StatisticsPage() {
                 return `<tr>
                 <td>${idx + 1}</td>
                 <td><strong>${cat.name}</strong></td>
-                <td>${getMedalCellHTML(cat, r?.first, r?.club1)}</td>
-                <td>${getMedalCellHTML(cat, r?.second, r?.club2)}</td>
-                <td>${getMedalCellHTML(cat, r?.third1, r?.club3a)}</td>
-                <td>${getMedalCellHTML(cat, r?.third2, r?.club3b)}</td>
+                <td>${getMedalCellHTML(cat, r, "first", r?.first, r?.club1)}</td>
+                <td>${getMedalCellHTML(cat, r, "second", r?.second, r?.club2)}</td>
+                <td>${getMedalCellHTML(cat, r, "third1", r?.third1, r?.club3a)}</td>
+                <td>${getMedalCellHTML(cat, r, "third2", r?.third2, r?.club3b)}</td>
               </tr>`;
               })
               .join("")}
@@ -2968,38 +3072,94 @@ export default function StatisticsPage() {
   };
 
   const getClubDelegationSummary = () => {
-    const allAthletes = getAllAthletes();
-    const summary = clubs.map((club) => {
-      const regInfo = getClubRegistration(club);
-      const refAthletes = allAthletes.filter((a) => a.club?.trim() === club);
-
-      const uniqueAthletes = new Set();
-      const uniqueMale = new Set();
-      const uniqueFemale = new Set();
-
-      refAthletes.forEach((a) => {
-        const key = getAthleteIdentityKey(a);
-        uniqueAthletes.add(key);
-        if (a.gender === "male") uniqueMale.add(key);
-        if (a.gender === "female") uniqueFemale.add(key);
-      });
-
+    const summary = buildDelegationStatistics(tournament).rows;
+    return summary.map((item) => {
+      const regInfo = getClubRegistration(item.club);
       return {
-        club,
+        ...item,
         teamLeader: regInfo.teamLeader || "",
         coaches: regInfo.coaches || [],
-        teamLeaderCount: regInfo.teamLeader ? 1 : 0,
-        coachCount: (regInfo.coaches || []).filter(Boolean).length,
-        maleCount: uniqueMale.size,
-        femaleCount: uniqueFemale.size,
-        athleteCount: uniqueAthletes.size,
-        totalEntries: refAthletes.length,
-        submittedAt: regInfo.submittedAt || "" // NEW FIELD
+        submittedAt: regInfo.submittedAt || "",
       };
     });
-
-    return summary.sort((a, b) => a.club.localeCompare(b.club, "vi"));
   };
+
+  const getProgressSessionFromTime = (time) => {
+    const hour = Number.parseInt(String(time || "").split(":")[0] || "", 10);
+    if (!Number.isFinite(hour)) return "unspecified";
+    if (hour < 12) return "morning";
+    if (hour < 17) return "afternoon";
+    return "evening";
+  };
+
+  const getProgressSessionLabel = (session) => ({
+    morning: "Buổi sáng",
+    afternoon: "Buổi chiều",
+    evening: "Buổi tối",
+    unspecified: "Chưa có giờ thi",
+  }[session] || session);
+
+  const getProgressSchedule = (category) => schedule[category.id] || {};
+  const clubProgressDates = [...new Set(
+    (tournament.categories || []).map((category) => getProgressSchedule(category).date).filter(Boolean),
+  )].sort();
+  const clubProgressSessions = [...new Set(
+    (tournament.categories || [])
+      .filter((category) => clubProgressDate === "all" || getProgressSchedule(category).date === clubProgressDate)
+      .map((category) => getProgressSessionFromTime(getProgressSchedule(category).time)),
+  )].sort();
+
+  const isCategoryInClubProgressScope = (category) => {
+    const itemSchedule = getProgressSchedule(category);
+    if (clubProgressDate !== "all" && itemSchedule.date !== clubProgressDate) return false;
+    if (clubProgressSession !== "all" && getProgressSessionFromTime(itemSchedule.time) !== clubProgressSession) return false;
+    // A selected date/session represents actual scheduled content only.
+    if ((clubProgressDate !== "all" || clubProgressSession !== "all") && !itemSchedule.date) return false;
+    return true;
+  };
+
+  const clubProgressPendingCategories = (tournament.categories || [])
+    .filter((category) => isCategoryInClubProgressScope(category))
+    .filter((category) => !String(getCategoryResults(category.id)?.first || "").trim())
+    .sort((left, right) => String(left.name || "").localeCompare(String(right.name || ""), "vi"));
+
+  // A delegation still has an item to compete in while one of its registered
+  // categories in the selected schedule scope has not produced a final result.
+  // It is intentionally counted by category, not by athlete or match.
+  const getClubCompetitionProgress = () => {
+    const rows = new Map();
+    for (const category of tournament.categories || []) {
+      if (!isCategoryInClubProgressScope(category)) continue;
+      if (clubProgressCategory !== "all" && category.id !== clubProgressCategory) continue;
+      const clubsInCategory = new Set(
+        (category.athletes || [])
+          .map((athlete) => String(athlete.club || "").trim())
+          .filter(Boolean),
+      );
+      if (clubsInCategory.size === 0) continue;
+      const result = getCategoryResults(category.id);
+      const completed = Boolean(String(result?.first || "").trim());
+      for (const club of clubsInCategory) {
+        if (!rows.has(club)) {
+          rows.set(club, { club, total: 0, completed: 0, pending: 0, pendingNames: [] });
+        }
+        const row = rows.get(club);
+        row.total += 1;
+        if (completed) row.completed += 1;
+        else {
+          row.pending += 1;
+          row.pendingNames.push(category.name || "Nội dung chưa đặt tên");
+        }
+      }
+    }
+    return [...rows.values()].sort(
+      (left, right) => right.pending - left.pending || left.club.localeCompare(right.club, "vi"),
+    );
+  };
+
+  const clubCompetitionProgress = getClubCompetitionProgress();
+  const allClubProgressExpanded = clubCompetitionProgress.length > 0
+    && clubCompetitionProgress.every((item) => expandedClubProgress.has(item.club));
 
   // Export delegation stats to Excel (official format)
   const handleExportDelegation = () => {
@@ -3289,6 +3449,7 @@ export default function StatisticsPage() {
             "Họ tên VĐV": a.name,
             "Giới tính": a.gender === "male" ? "Nam" : (a.gender === "female" ? "Nữ" : "—"),
             CLB: a.club || "",
+            ...(isSchoolTournament ? { Trường: a.school || "", Lớp: a.athleteClass || a.className || "" } : {}),
             "Cân nặng": a.weight || "",
           });
         });
@@ -3301,6 +3462,7 @@ export default function StatisticsPage() {
       { wch: 25 },
       { wch: 10 },
       { wch: 25 },
+      ...(isSchoolTournament ? [{ wch: 24 }, { wch: 12 }] : []),
       { wch: 10 },
     ];
     XLSX.utils.book_append_sheet(wb, ws, "VĐV theo hạng mục");
@@ -3367,6 +3529,7 @@ export default function StatisticsPage() {
                 <th style="border:1px solid #000;padding:6px;text-align:left;">Họ tên</th>
                 <th style="border:1px solid #000;padding:6px;width:80px;">Giới tính</th>
                 <th style="border:1px solid #000;padding:6px;text-align:left;">Đơn vị/CLB</th>
+                ${isSchoolTournament ? '<th style="border:1px solid #000;padding:6px;text-align:left;">Trường</th><th style="border:1px solid #000;padding:6px;width:70px;">Lớp</th>' : ""}
                 ${
                   cat.type === "kumite"
                     ? '<th style="border:1px solid #000;padding:6px;width:80px;">Cân nặng</th>'
@@ -3391,6 +3554,7 @@ export default function StatisticsPage() {
                   <td style="border:1px solid #000;padding:6px;">${
                     a.club || ""
                   }</td>
+                  ${isSchoolTournament ? `<td style="border:1px solid #000;padding:6px;">${escapeHtml(a.school || "")}</td><td style="border:1px solid #000;padding:6px;text-align:center;">${escapeHtml(a.athleteClass || a.className || "")}</td>` : ""}
                   ${
                     cat.type === "kumite"
                       ? `<td style="border:1px solid #000;padding:6px;text-align:center;">${
@@ -3457,13 +3621,14 @@ export default function StatisticsPage() {
     const wb = XLSX.utils.book_new();
     const clubAthleteData = [];
     delegations.forEach((d) => {
-      const allAth = getAllAthletes().filter((a) => a.club?.trim() === d.club);
+      const allAth = dedupeRegistrationEntries(getAllAthletes().filter((a) => a.club?.trim() === d.club));
       allAth.forEach((a, i) => {
         clubAthleteData.push({
           CLB: d.club,
           STT: i + 1,
           "Họ tên VĐV": a.name,
           "Giới tính": a.gender === "male" ? "Nam" : (a.gender === "female" ? "Nữ" : "—"),
+          ...(isSchoolTournament ? { Trường: a.school || "", Lớp: a.athleteClass || a.className || "" } : {}),
           "Hạng mục": a.categoryName,
           "Cân nặng": a.weight || "",
         });
@@ -3475,6 +3640,7 @@ export default function StatisticsPage() {
       { wch: 5 },
       { wch: 25 },
       { wch: 10 },
+      ...(isSchoolTournament ? [{ wch: 24 }, { wch: 12 }] : []),
       { wch: 30 },
       { wch: 10 },
     ];
@@ -3525,7 +3691,7 @@ export default function StatisticsPage() {
     `;
 
     delegations.forEach((d) => {
-      const allAth = getAllAthletes().filter((a) => a.club?.trim() === d.club);
+      const allAth = dedupeRegistrationEntries(getAllAthletes().filter((a) => a.club?.trim() === d.club));
       const uniqueAthleteCount = new Set(allAth.map(getAthleteIdentityKey)).size;
       if (allAth.length === 0) return;
       htmlContent += `
@@ -3540,6 +3706,7 @@ export default function StatisticsPage() {
                 <th style="border:1px solid #000;padding:6px;width:40px;">STT</th>
                 <th style="border:1px solid #000;padding:6px;text-align:left;">Họ tên</th>
                 <th style="border:1px solid #000;padding:6px;width:80px;">Giới tính</th>
+                ${isSchoolTournament ? '<th style="border:1px solid #000;padding:6px;text-align:left;">Trường</th><th style="border:1px solid #000;padding:6px;width:70px;">Lớp</th>' : ""}
                 <th style="border:1px solid #000;padding:6px;text-align:left;">Hạng mục</th>
                 <th style="border:1px solid #000;padding:6px;width:80px;">Cân nặng</th>
               </tr>
@@ -3558,6 +3725,7 @@ export default function StatisticsPage() {
                   <td style="border:1px solid #000;padding:6px;text-align:center;">${
                     a.gender === "male" ? "Nam" : (a.gender === "female" ? "Nữ" : "—")
                   }</td>
+                  ${isSchoolTournament ? `<td style="border:1px solid #000;padding:6px;">${escapeHtml(a.school || "")}</td><td style="border:1px solid #000;padding:6px;text-align:center;">${escapeHtml(a.athleteClass || a.className || "")}</td>` : ""}
                   <td style="border:1px solid #000;padding:6px;">${
                     a.categoryName
                   }</td>
@@ -3616,9 +3784,9 @@ export default function StatisticsPage() {
       .filter((delegation) => selectedDelegationClubs.has(delegation.club))
       .map((delegation) => ({
         delegation,
-        athletes: getAllAthletes().filter(
+        athletes: dedupeRegistrationEntries(getAllAthletes().filter(
           (athlete) => athlete.club?.trim() === delegation.club
-        ),
+        )),
       }))
       .filter((item) => item.athletes.length > 0);
 
@@ -3646,6 +3814,7 @@ export default function StatisticsPage() {
           STT: athleteIndex + 1,
           "Họ tên VĐV": athlete.name,
           "Giới tính": athlete.gender === "male" ? "Nam" : athlete.gender === "female" ? "Nữ" : "—",
+          ...(isSchoolTournament ? { Trường: athlete.school || "", Lớp: athlete.athleteClass || athlete.className || "" } : {}),
           "Hạng mục": athlete.categoryName,
           "Cân nặng": athlete.weight || "",
         }));
@@ -3654,6 +3823,7 @@ export default function StatisticsPage() {
           { wch: 6 },
           { wch: 28 },
           { wch: 12 },
+          ...(isSchoolTournament ? [{ wch: 24 }, { wch: 12 }] : []),
           { wch: 36 },
           { wch: 12 },
         ];
@@ -3719,11 +3889,12 @@ export default function StatisticsPage() {
       <h1>Danh sách VĐV theo đơn vị</h1>
       <h2>${escapeHtml(tournament.name)}</h2>
       <div class="club-title"><strong>${escapeHtml(delegation.club)}</strong><span>${uniqueAthleteCount} VĐV / ${athletes.length} lượt đăng ký</span></div>
-      <table><thead><tr><th style="width:42px">STT</th><th>Họ tên</th><th style="width:78px">Giới tính</th><th>Hạng mục</th><th style="width:76px">Cân nặng</th></tr></thead>
+      <table><thead><tr><th style="width:42px">STT</th><th>Họ tên</th><th style="width:78px">Giới tính</th>${isSchoolTournament ? '<th>Trường</th><th style="width:68px">Lớp</th>' : ""}<th>Hạng mục</th><th style="width:76px">Cân nặng</th></tr></thead>
       <tbody>${athletes.map((athlete, index) => `<tr>
         <td class="center">${index + 1}</td>
         <td><strong>${escapeHtml(athlete.name)}</strong></td>
         <td class="center">${athlete.gender === "male" ? "Nam" : athlete.gender === "female" ? "Nữ" : "—"}</td>
+        ${isSchoolTournament ? `<td>${escapeHtml(athlete.school || "")}</td><td class="center">${escapeHtml(athlete.athleteClass || athlete.className || "")}</td>` : ""}
         <td>${escapeHtml(athlete.categoryName)}</td>
         <td class="center">${athlete.weight ? `${escapeHtml(athlete.weight)}kg` : ""}</td>
       </tr>`).join("")}</tbody></table>
@@ -4140,6 +4311,14 @@ export default function StatisticsPage() {
             🏢 Thống kê đoàn
           </button>
           <button
+            className={`stats-tab ${
+              activeTab === "club-progress" ? "active" : ""
+            }`}
+            onClick={() => setActiveTab("club-progress")}
+          >
+            ⚡ Tiến độ CLB/đội
+          </button>
+          <button
             className={`stats-tab ${activeTab === "athlete-check" ? "active" : ""}`}
             onClick={() => setActiveTab("athlete-check")}
           >
@@ -4169,6 +4348,129 @@ export default function StatisticsPage() {
         {activeTab === "athlete-check" && (
           <div className="stats-content">
             <AthleteCheckPanel tournament={tournament} dispatch={dispatch} toast={toast} />
+          </div>
+        )}
+
+        {/* ===== TAB: CLUB COMPETITION PROGRESS ===== */}
+        {activeTab === "club-progress" && (
+          <div className="stats-content">
+            <div className="section-card">
+              <h3 style={{ margin: "0 0 6px" }}>⚡ Tiến độ thi đấu theo CLB/đội</h3>
+              <p style={{ color: "#64748b", fontSize: "13px", margin: "0 0 12px" }}>
+                Mỗi nội dung có VĐV/đội của CLB được tính một lần. Khi chọn ngày hoặc buổi, bảng chỉ tính nội dung đã xếp trong phạm vi đó.
+              </p>
+              <div className="filter-bar club-progress-filter-bar" aria-label="Lọc tiến độ CLB và đội">
+                <div className="filter-group">
+                  <label htmlFor="club-progress-date">Ngày thi</label>
+                  <select
+                    id="club-progress-date"
+                    className="filter-select"
+                    value={clubProgressDate}
+                    onChange={(event) => {
+                      setClubProgressDate(event.target.value);
+                      setClubProgressSession("all");
+                      setClubProgressCategory("all");
+                    }}
+                  >
+                    <option value="all">Tất cả ngày</option>
+                    {clubProgressDates.map((date) => <option key={date} value={date}>{String(date).split("-").reverse().join("/")}</option>)}
+                  </select>
+                </div>
+                <div className="filter-group">
+                  <label htmlFor="club-progress-session">Buổi thi</label>
+                  <select
+                    id="club-progress-session"
+                    className="filter-select"
+                    value={clubProgressSession}
+                    onChange={(event) => {
+                      setClubProgressSession(event.target.value);
+                      setClubProgressCategory("all");
+                    }}
+                  >
+                    <option value="all">Tất cả buổi</option>
+                    {clubProgressSessions.map((session) => <option key={session} value={session}>{getProgressSessionLabel(session)}</option>)}
+                  </select>
+                </div>
+                <div className="filter-group club-progress-category-filter">
+                  <label htmlFor="club-progress-category">Nội dung chưa đánh</label>
+                  <select
+                    id="club-progress-category"
+                    className="filter-select"
+                    value={clubProgressCategory}
+                    onChange={(event) => setClubProgressCategory(event.target.value)}
+                  >
+                    <option value="all">Tất cả nội dung còn thi</option>
+                    {clubProgressPendingCategories.map((category) => <option key={category.id} value={category.id}>{category.name || "Nội dung chưa đặt tên"}</option>)}
+                  </select>
+                </div>
+              </div>
+              {clubCompetitionProgress.length > 0 && (
+                <div className="club-progress-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setExpandedClubProgress(
+                      allClubProgressExpanded ? new Set() : new Set(clubCompetitionProgress.map((item) => item.club)),
+                    )}
+                  >
+                    {allClubProgressExpanded ? "Thu gọn tất cả" : "Mở tất cả"}
+                  </button>
+                </div>
+              )}
+              <div className="table-responsive">
+                <table className="stats-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: "42px", textAlign: "center" }}>TT</th>
+                      <th>Đơn vị / CLB</th>
+                      <th style={{ width: "100px", textAlign: "center" }}>Tham gia</th>
+                      <th style={{ width: "100px", textAlign: "center" }}>Đã xong</th>
+                      <th style={{ width: "100px", textAlign: "center" }}>Còn thi</th>
+                      <th>Nội dung chưa đánh</th>
+                    </tr>
+                  </thead>
+                  {clubCompetitionProgress.map((item, index) => {
+                    const expanded = expandedClubProgress.has(item.club);
+                    return (
+                      <tbody key={item.club} className="club-progress-group">
+                        <tr>
+                          <td style={{ textAlign: "center" }}>{index + 1}</td>
+                          <td style={{ fontWeight: 600 }}>{item.club}</td>
+                          <td style={{ textAlign: "center" }}>{item.total}</td>
+                          <td style={{ textAlign: "center", color: "#15803d", fontWeight: 700 }}>{item.completed}</td>
+                          <td style={{ textAlign: "center", color: item.pending ? "#dc2626" : "#15803d", fontWeight: 800 }}>
+                            {item.pending}
+                          </td>
+                          <td>
+                            {item.pending > 0 ? (
+                              <button
+                                type="button"
+                                className="club-progress-toggle"
+                                aria-expanded={expanded}
+                                onClick={() => setExpandedClubProgress((current) => {
+                                  const next = new Set(current);
+                                  if (next.has(item.club)) next.delete(item.club);
+                                  else next.add(item.club);
+                                  return next;
+                                })}
+                              >
+                                {expanded ? "Thu gọn" : `Mở ${item.pending} nội dung`}
+                              </button>
+                            ) : "Đã hoàn tất"}
+                          </td>
+                        </tr>
+                        {expanded && item.pendingNames.map((name, pendingIndex) => (
+                          <tr key={`${item.club}-${name}`} className="club-progress-detail-row">
+                            <td style={{ textAlign: "center" }}>{pendingIndex + 1}</td>
+                            <td colSpan={5}>{name}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    );
+                  })}
+                </table>
+              </div>
+            </div>
           </div>
         )}
 
@@ -5190,9 +5492,9 @@ export default function StatisticsPage() {
               </div>
 
               {clubs.map((club) => {
-                const allAth = getAllAthletes().filter(
+                const allAth = dedupeRegistrationEntries(getAllAthletes().filter(
                   (a) => a.club?.trim() === club
-                );
+                ));
                 if (allAth.length === 0) return null;
                 const isSelected = selectedDelegationClubs.has(club);
 
@@ -5290,6 +5592,21 @@ export default function StatisticsPage() {
           <div className="stats-content">
             <div className="section-card" style={{ marginBottom: "20px" }}>
               <h3>⚙️ Cài đặt Mức lệ phí</h3>
+              <div className="form-group" style={{ marginTop: "16px", maxWidth: "420px" }}>
+                <label htmlFor="fee-mode">Phương thức tính lệ phí</label>
+                <select id="fee-mode" value={feeMode} onChange={(e) => handleFeeSettingsChange("feeMode", e.target.value)} className="form-input">
+                  <option value="per_athlete">Theo số VĐV cá nhân</option>
+                  <option value="per_entry">Theo từng nội dung cá nhân đăng ký</option>
+                  <option value="tiered_quantity">Theo bậc số lượng</option>
+                </select>
+                <small style={{ color: "#64748b", marginTop: "4px", display: "block" }}>
+                  {feeMode === "per_athlete"
+                    ? "Mỗi VĐV cá nhân chỉ tính một lần, dù đăng ký nhiều nội dung."
+                    : feeMode === "per_entry"
+                      ? "Mỗi lượt đăng ký nội dung cá nhân được tính phí riêng."
+                      : "Áp dụng mức phí theo tổng số VĐV cá nhân của từng đoàn."}
+                </small>
+              </div>
               <div
                 style={{
                   display: "flex",
@@ -5302,7 +5619,7 @@ export default function StatisticsPage() {
                   className="form-group"
                   style={{ flex: 1, minWidth: "200px" }}
                 >
-                  <label>Lệ phí cá nhân (VNĐ/01 nội dung)</label>
+                  <label>{feeMode === "per_entry" ? "Lệ phí mặc định (VNĐ/lượt)" : "Lệ phí mặc định (VNĐ/VĐV)"}</label>
                   <input
                     type="text"
                     inputMode="numeric"
@@ -5382,6 +5699,26 @@ export default function StatisticsPage() {
                   </small>
                 </div>
               </div>
+              {feeMode === "tiered_quantity" && (
+                <div style={{ display: "grid", gap: "10px", marginTop: "16px" }}>
+                  <div className="form-group" style={{ maxWidth: "360px" }}>
+                    <label htmlFor="quantity-tier-method">Cách áp dụng mức bậc</label>
+                    <select id="quantity-tier-method" value={feeSettings.quantityTierMethod || "per_unit"} onChange={(e) => handleFeeSettingsChange("quantityTierMethod", e.target.value)} className="form-input">
+                      <option value="per_unit">Đơn giá × số lượng trong bậc</option>
+                      <option value="flat">Khoán cố định cho cả đoàn trong bậc</option>
+                    </select>
+                  </div>
+                  {quantityTiers.map((tier, index) => (
+                    <div key={`${tier.min || 0}-${index}`} style={{ display: "flex", flexWrap: "wrap", gap: "10px", alignItems: "end" }}>
+                      <label className="form-group" style={{ flex: 1, minWidth: "120px" }}><span>Từ số lượng</span><input type="text" inputMode="numeric" value={formatFeeInput(tier.min)} onChange={(e) => updateQuantityTier(index, "min", e.target.value)} className="form-input" /></label>
+                      <label className="form-group" style={{ flex: 1, minWidth: "120px" }}><span>Đến số lượng</span><input type="text" inputMode="numeric" value={tier.max ? formatFeeInput(tier.max) : ""} placeholder="Không giới hạn" onChange={(e) => updateQuantityTier(index, "max", e.target.value)} className="form-input" /></label>
+                      <label className="form-group" style={{ flex: 1, minWidth: "160px" }}><span>{feeSettings.quantityTierMethod === "flat" ? "Mức khoán (VNĐ)" : "Đơn giá (VNĐ)"}</span><input type="text" inputMode="numeric" value={formatFeeInput(tier.fee)} onChange={(e) => updateQuantityTier(index, "fee", e.target.value)} className="form-input" /></label>
+                      <button type="button" className="btn btn-secondary" onClick={() => handleFeeSettingsChange("quantityTiers", quantityTiers.filter((_, tierIndex) => tierIndex !== index))}>Xóa bậc</button>
+                    </div>
+                  ))}
+                  <button type="button" className="btn btn-secondary" style={{ width: "fit-content" }} onClick={() => handleFeeSettingsChange("quantityTiers", [...quantityTiers, { min: 1, max: 0, fee: 0 }])}>Thêm bậc số lượng</button>
+                </div>
+              )}
             </div>
 
             <div 
@@ -6079,21 +6416,29 @@ export default function StatisticsPage() {
                               <td><strong>${cat.name}</strong></td>
                               <td>${getMedalCellHTML(
                                 cat,
+                                r,
+                                "first",
                                 r?.first,
                                 r?.club1
                               )}</td>
                               <td>${getMedalCellHTML(
                                 cat,
+                                r,
+                                "second",
                                 r?.second,
                                 r?.club2
                               )}</td>
                               <td>${getMedalCellHTML(
                                 cat,
+                                r,
+                                "third1",
                                 r?.third1,
                                 r?.club3a
                               )}</td>
                               <td>${getMedalCellHTML(
                                 cat,
+                                r,
+                                "third2",
                                 r?.third2,
                                 r?.club3b
                               )}</td>

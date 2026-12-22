@@ -139,6 +139,7 @@ const getEvaluation = (entry, cardRecord, weighRecord, tolerance) => {
 };
 
 export default function AthleteCheckPanel({ tournament, dispatch, toast }) {
+  const isSchoolTournament = Boolean(tournament?.isSchoolTournament);
   const [search, setSearch] = useState("");
   const [clubFilter, setClubFilter] = useState("all");
   const [typeFilter, setTypeFilter] = useState("all");
@@ -386,6 +387,7 @@ export default function AthleteCheckPanel({ tournament, dispatch, toast }) {
         "Họ tên VĐV": row.athlete.name || "",
         "Năm sinh": getBirthYear(row.athlete),
         "Đơn vị/CLB": row.athlete.club || "",
+        ...(isSchoolTournament ? { Trường: row.athlete.school || "", Lớp: row.athlete.athleteClass || row.athlete.className || "" } : {}),
         "Hạng mục": row.categoryName || "",
         "Đã check thẻ": row.cardRecord.checked ? "Có" : "Chưa",
       };
@@ -412,6 +414,7 @@ export default function AthleteCheckPanel({ tournament, dispatch, toast }) {
           { wch: 25 },
           { wch: 11 },
           { wch: 22 },
+          ...(isSchoolTournament ? [{ wch: 22 }, { wch: 10 }] : []),
           { wch: 30 },
           { wch: 14 },
           { wch: 12 },
@@ -425,6 +428,7 @@ export default function AthleteCheckPanel({ tournament, dispatch, toast }) {
           { wch: 25 },
           { wch: 11 },
           { wch: 22 },
+          ...(isSchoolTournament ? [{ wch: 22 }, { wch: 10 }] : []),
           { wch: 30 },
           { wch: 14 },
           { wch: 18 },
@@ -450,7 +454,15 @@ export default function AthleteCheckPanel({ tournament, dispatch, toast }) {
         const weightCells = hasKumiteRows
           ? `<td>${row.isKumite ? escapeHtml(formatWeightLimits(row, tolerance)) : "—"}</td><td>${row.isKumite ? escapeHtml(row.weighRecord.actualWeight ?? "") : "—"}</td><td>${row.isKumite ? escapeHtml(difference) : "—"}</td>`
           : "";
-        return `<tr class="${row.evaluation.code === "fail" ? "failed" : ""}"><td>${index + 1}</td><td class="left"><strong>${escapeHtml(row.athlete.name)}</strong><br><small>${escapeHtml(row.athlete.club)}</small></td><td class="left">${escapeHtml(row.categoryName)}</td>${weightCells}<td>${row.cardRecord.checked ? "☑" : "☐"}</td><td><strong>${escapeHtml(row.evaluation.label)}</strong></td><td class="left">${escapeHtml(row.weighRecord.note || "")}</td></tr>`;
+        const schoolInfo = isSchoolTournament
+          ? [
+              row.athlete.school,
+              row.athlete.athleteClass || row.athlete.className,
+            ]
+              .filter(Boolean)
+              .join(" - ")
+          : "";
+        return `<tr class="${row.evaluation.code === "fail" ? "failed" : ""}"><td>${index + 1}</td><td class="left"><strong>${escapeHtml(row.athlete.name)}</strong><br><small>${escapeHtml(row.athlete.club)}${schoolInfo ? ` • ${escapeHtml(schoolInfo)}` : ""}</small></td><td class="left">${escapeHtml(row.categoryName)}</td>${weightCells}<td>${row.cardRecord.checked ? "☑" : "☐"}</td><td><strong>${escapeHtml(row.evaluation.label)}</strong></td><td class="left">${escapeHtml(row.weighRecord.note || "")}</td></tr>`;
       })
       .join("");
     const weightHeaders = hasKumiteRows
@@ -665,6 +677,7 @@ export default function AthleteCheckPanel({ tournament, dispatch, toast }) {
               <th>STT</th>
               <th>VĐV</th>
               <th>Đơn vị</th>
+              {isSchoolTournament && <th>Trường / Lớp</th>}
               <th>Hạng mục</th>
               {hasKumiteRows && <th>Giới hạn hạng cân</th>}
               <th>Check thẻ</th>
@@ -696,6 +709,16 @@ export default function AthleteCheckPanel({ tournament, dispatch, toast }) {
                     )}
                   </td>
                   <td>{row.athlete.club || "—"}</td>
+                  {isSchoolTournament && (
+                    <td>
+                      {[
+                        row.athlete.school,
+                        row.athlete.athleteClass || row.athlete.className,
+                      ]
+                        .filter(Boolean)
+                        .join(" - ") || "—"}
+                    </td>
+                  )}
                   <td>
                     <strong>{row.categoryName}</strong>
                   </td>

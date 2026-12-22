@@ -19,6 +19,7 @@ export default function Bracket({
   printMode = false,
   dragEnabled = true, // Bật/tắt tính năng drag & drop
   dimCompleted = false,
+  hideTeamMembers = false,
 }) {
   const isTeamBracket = bracket?.isTeamBracket || false;
   const [contextMenu, setContextMenu] = useState(null); // { x, y, match, athleteSlot }
@@ -271,7 +272,7 @@ export default function Bracket({
                           >
                             {match.athlete1?.name || ""}
                           </span>
-                          {match.athlete1?.members && (
+                          {!hideTeamMembers && match.athlete1?.members && (
                             <span
                               className="club"
                               style={{
@@ -373,7 +374,7 @@ export default function Bracket({
                           >
                             {match.athlete2?.name || ""}
                           </span>
-                          {match.athlete2?.members && (
+                          {!hideTeamMembers && match.athlete2?.members && (
                             <span
                               className="club"
                               style={{
@@ -494,7 +495,7 @@ export default function Bracket({
                             ({match.winner.club})
                           </span>
                         )}
-                        {isTeamBracket && match.winner?.members && (
+                        {isTeamBracket && !hideTeamMembers && match.winner?.members && (
                           <span
                             className="champion-club"
                             style={{ fontSize: "10px", color: "#64748b" }}

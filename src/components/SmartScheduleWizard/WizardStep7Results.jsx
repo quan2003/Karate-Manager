@@ -18,6 +18,7 @@ export function WizardStep7Results({
   minRestMinutes,
   tournamentDays,
   customEvents,
+  onExportResearchLog,
 }) {
   const [activeDay, setActiveDay] = useState(tournamentDays[0] || "");
   const distinctPlans = useMemo(() => filterMeaningfulPlans(solveResult?.plans || []), [solveResult]);
@@ -56,11 +57,18 @@ export function WizardStep7Results({
         <strong style={{ fontSize: "13px", color: "#0f172a" }}>
           📊 Kết quả xếp lịch & Đánh giá ({distinctPlans.length} phương án khác biệt · {(solveResult.elapsedMs / 1000).toFixed(1)}s)
         </strong>
-        {statusMeta && (
-          <span data-tour-id="tour-result-status" style={{ fontSize: "11px", fontWeight: 700, padding: "3px 9px", borderRadius: "999px", background: statusMeta.bg, color: statusMeta.color }}>
-            {statusMeta.label}
-          </span>
-        )}
+        <div style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }}>
+          {statusMeta && (
+            <span data-tour-id="tour-result-status" style={{ fontSize: "11px", fontWeight: 700, padding: "3px 9px", borderRadius: "999px", background: statusMeta.bg, color: statusMeta.color }}>
+              {statusMeta.label}
+            </span>
+          )}
+          {onExportResearchLog && (
+            <button type="button" className="btn btn-secondary btn-sm" style={{ fontSize: "11px" }} onClick={onExportResearchLog}>
+              📥 Xuất Research Log (JSON)
+            </button>
+          )}
+        </div>
       </div>
 
       {solveResult.usedFallback && solveResult.fallbackNotice && (

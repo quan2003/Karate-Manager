@@ -7,7 +7,7 @@ import {
 } from "../context/TournamentContext";
 import Modal from "../components/common/Modal";
 import ConfirmDialog from "../components/common/ConfirmDialog";
-import { exportAllBracketsToPDF } from "../services/pdfService";
+import { exportAllBracketsToPDF, exportBatchBracketsToFolder } from "../services/pdfService";
 import {
   parseCategoriesExcel,
   generateCategoriesTemplate,
@@ -37,6 +37,7 @@ import { useOnboarding } from "../context/OnboardingContext";
 import { publishTournament, unpublishTournament, fetchTournamentById } from "../services/supabaseService";
 import { downloadAthleteImportTemplate } from "../services/athleteTemplateService";
 import { getOrCreateCloudResultRelayId } from "../services/cloudSyncService";
+import { normalizeKataList } from "../domain/kataCatalog.js";
 import { BRONZE_MODES, resolveBronzeMode } from "../domain/bronzeMode.js";
 import {
   BRONZE_MODE_CHANGE_STATUSES,
@@ -274,6 +275,7 @@ export default function TournamentPage() {
   // Filters
   const [filterType, setFilterType] = useState(() => searchParams.get("type") || "all");
   const [filterGender, setFilterGender] = useState(() => searchParams.get("gender") || "all");
+  const [filterDate, setFilterDate] = useState(() => searchParams.get("date") || "all");
   const [filterSession, setFilterSession] = useState(() => searchParams.get("session") || "all");
   const [filterAthleteCount, setFilterAthleteCount] = useState(() => searchParams.get("athletes") || "all");
   const [searchQuery, setSearchQuery] = useState(() => searchParams.get("q") || "");
@@ -292,6 +294,7 @@ export default function TournamentPage() {
       setOrDelete("q", searchQuery);
       setOrDelete("type", filterType, "all");
       setOrDelete("gender", filterGender, "all");
+      setOrDelete("date", filterDate, "all");
       setOrDelete("session", filterSession, "all");
       setOrDelete("athletes", filterAthleteCount, "all");
 
@@ -310,7 +313,7 @@ export default function TournamentPage() {
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [filterAthleteCount, filterGender, filterSession, filterType, listKey, location.pathname, location.search, location.state, navigate, searchQuery]);
+  }, [filterAthleteCount, filterDate, filterGender, filterSession, filterType, listKey, location.pathname, location.search, location.state, navigate, searchQuery]);
 
   // Keep session state current when filters are changed or explicitly cleared (debounced).
   useEffect(() => {
@@ -320,7 +323,7 @@ export default function TournamentPage() {
         ...saved,
         listKey,
         route: `${location.pathname}${location.search}`,
-        filters: { searchQuery, filterType, filterGender, filterSession, filterAthleteCount },
+        filters: { searchQuery, filterType, filterGender, filterDate, filterSession, filterAthleteCount },
         sort: saved.sort || "default",
         page: saved.page || 1,
         pendingRestore: shouldRestoreListRef.current
@@ -330,7 +333,7 @@ export default function TournamentPage() {
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [filterAthleteCount, filterGender, filterSession, filterType, listKey, location.pathname, location.search, searchQuery]);
+  }, [filterAthleteCount, filterDate, filterGender, filterSession, filterType, listKey, location.pathname, location.search, searchQuery]);
 
   useEffect(() => {
     dispatch({ type: ACTIONS.SET_CURRENT_TOURNAMENT, payload: id });
@@ -363,10 +366,39 @@ export default function TournamentPage() {
   }, [showLinkModal, id]);
 
   const tournament = currentTournament || tournaments.find((t) => t.id === id);
+  const [additionalKatasDraft, setAdditionalKatasDraft] = useState("");
   useEffect(() => {
     if (!tournament) return;
     setAllowTwoParticipantsDraw(getTournamentDrawMinimum(tournament) === 2);
   }, [tournament?.id, tournament?.drawSettings?.minimumParticipants]);
+  useEffect(() => {
+    const configuredKatas = tournament?.kataSettings?.additionalKatas
+      || tournament?.kataSettings?.customKatas
+      || [];
+    setAdditionalKatasDraft(Array.isArray(configuredKatas) ? configuredKatas.join("\n") : String(configuredKatas || ""));
+  }, [tournament?.id]);
+
+  const handleSaveAdditionalKatas = () => {
+    if (!tournament) return;
+    const additionalKatas = normalizeKataList(additionalKatasDraft);
+    dispatch({
+      type: ACTIONS.UPDATE_TOURNAMENT,
+      payload: {
+        id: tournament.id,
+        kataSettings: {
+          ...(tournament.kataSettings || {}),
+          includeWkf: tournament.kataSettings?.includeWkf !== false,
+          additionalKatas,
+        },
+      },
+    });
+    setAdditionalKatasDraft(additionalKatas.join("\n"));
+    toast.success(
+      additionalKatas.length
+        ? `Đã lưu ${additionalKatas.length} bài quyền bổ sung`
+        : "Đã xóa danh sách bài quyền bổ sung"
+    );
+  };
   useEffect(() => {
     let active = true;
 
@@ -464,8 +496,11 @@ export default function TournamentPage() {
     if (filterGender !== "all") {
       cats = cats.filter(c => c.gender === filterGender);
     }
+    if (filterDate !== "all") {
+      cats = cats.filter(c => getCategoryScheduleAssignments(c).some((assignment) => assignment.date === filterDate));
+    }
     if (filterSession !== "all") {
-      cats = cats.filter(c => (c.session || "buoi1") === filterSession);
+      cats = cats.filter(c => getCategoryScheduledSessions(c).has(filterSession));
     }
     if (filterAthleteCount === "zero") {
       cats = cats.filter(c => (c.athletes?.length || 0) === 0);
@@ -477,18 +512,33 @@ export default function TournamentPage() {
     return cats;
   };
 
-  const getSessions = () => {
-    if (!tournament?.categories) return [];
-    const sessions = new Set();
-    tournament.categories.forEach(c => {
-      sessions.add(c.session || "buoi1");
-    });
-    return Array.from(sessions).sort();
+  // A category can be split across multiple mats, so include every schedule entry
+  // belonging to it. The session is derived from the actual assigned time instead
+  // of a category setting, keeping this filter in sync with the schedule page.
+  const getCategoryScheduleAssignments = (category) => {
+    const schedule = tournament?.schedule || {};
+    const categoryId = String(category.id);
+    return Object.entries(schedule)
+      .filter(([scheduleKey]) => scheduleKey === categoryId || scheduleKey.startsWith(`${categoryId}_split`))
+      .map(([, assignment]) => assignment)
+      .filter((assignment) => assignment && typeof assignment === "object");
   };
 
-  const getSessionLabel = (session) => {
-    const map = { buoi1: "Buổi 1", buoi2: "Buổi 2", buoi3: "Buổi 3", buoi4: "Buổi 4", buoi5: "Buổi 5" };
-    return map[session] || session;
+  const getCategoryScheduledSessions = (category) => {
+    const morningEnd = tournament?.scheduleConfig?.morningEnd || "11:30";
+    const [endHour, endMinute] = morningEnd.split(":").map(Number);
+    const morningEndMinutes = Number.isFinite(endHour) && Number.isFinite(endMinute)
+      ? endHour * 60 + endMinute
+      : 11 * 60 + 30;
+    const sessions = new Set();
+
+    getCategoryScheduleAssignments(category).forEach((assignment) => {
+      const [hour, minute] = String(assignment?.time || "").split(":").map(Number);
+      if (!Number.isFinite(hour) || !Number.isFinite(minute)) return;
+      sessions.add(hour * 60 + minute <= morningEndMinutes ? "morning" : "afternoon");
+    });
+
+    return sessions;
   };
 
   const restorableCategories = getFilteredCategories();
@@ -500,7 +550,7 @@ export default function TournamentPage() {
       ...saved,
       listKey,
       route: `${location.pathname}${location.search}`,
-      filters: { searchQuery, filterType, filterGender, filterSession, filterAthleteCount },
+      filters: { searchQuery, filterType, filterGender, filterDate, filterSession, filterAthleteCount },
       sort: saved.sort || "default",
       page: saved.page || 1,
       loadedCount: restorableCategories.length,
@@ -565,7 +615,14 @@ export default function TournamentPage() {
   }
 
   const filteredCategories = restorableCategories;
-  const sessions = getSessions();
+  const hasScheduledCategories = tournament.categories.some(
+    category => getCategoryScheduledSessions(category).size > 0
+  );
+  const scheduledDates = [...new Set(
+    tournament.categories.flatMap((category) =>
+      getCategoryScheduleAssignments(category).map((assignment) => String(assignment.date || "").slice(0, 10)).filter(Boolean),
+    ),
+  )].sort();
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -921,7 +978,8 @@ export default function TournamentPage() {
         tournament.schedule || null,
         splitSettings,
         sponsorLogos,
-        (progress) => setExportPDFProgress(progress)
+        (progress) => setExportPDFProgress(progress),
+        { hideTeamMembers: Boolean(tournament.hideTeamMembers) }
       );
       setShowExportPDFModal(false);
       toast.success(`Đã xuất PDF tổng hợp ${sorted.length} sơ đồ`);
@@ -1029,12 +1087,10 @@ export default function TournamentPage() {
     setExportingClubSigma(true);
     setClubSigmaProgress({ percent: 0, label: `Đang chuẩn bị xuất ${selectedClubs.length} file PDF...` });
 
-    let successCount = 0;
-    const totalClubs = selectedClubs.length;
-
     try {
       const splitSettings = tournament.splitSettings || { enabled: false, threshold: 20 };
       const sponsorLogos = tournament.sponsorLogos || null;
+      const batches = [];
 
       for (let i = 0; i < selectedClubs.length; i++) {
         const club = selectedClubs[i];
@@ -1061,34 +1117,43 @@ export default function TournamentPage() {
         if (categoriesToExport.length === 0) continue;
 
         const safeClubName = club.name.replace(/[/\\:*?"<>|]/g, '_');
-        const filename = `${safeClubName}_sigma.pdf`;
-
-        const basePercent = Math.round((i / totalClubs) * 100);
-        setClubSigmaProgress({
-          percent: basePercent,
-          label: `[${i + 1}/${totalClubs}] Đang xuất CLB: "${club.name}"...`
+        batches.push({
+          filename: `${safeClubName}_sigma.pdf`,
+          categories: [...categoriesToExport].sort(compareCategoriesForPDF),
+          tournamentName: tournament.name,
         });
-
-        const sorted = [...categoriesToExport].sort(compareCategoriesForPDF);
-        await exportAllBracketsToPDF(
-          sorted,
-          tournament.name,
-          filename,
-          tournament.schedule || null,
-          splitSettings,
-          sponsorLogos,
-          (p) => {
-            const stepPercent = Math.round(((p.percent || 0) / 100) * (100 / totalClubs));
-            setClubSigmaProgress({
-              percent: Math.min(99, basePercent + stepPercent),
-              label: `[${i + 1}/${totalClubs}] ${club.name}: ${p.label || ''}`
-            });
-          }
-        );
-        successCount++;
       }
 
-      toast.success(`🎉 Đã xuất thành công ${successCount} file PDF Sigma cho ${selectedClubs.length} CLB!`);
+      if (batches.length === 0) {
+        toast.error("Không có nội dung nào hợp lệ để xuất!");
+        return;
+      }
+
+      const safeTournamentName = (tournament.name || "Giai_dau").replace(/[/\\:*?"<>|]/g, "_");
+      const folderName = `${safeTournamentName}_Sigma_CLB`;
+
+      const result = await exportBatchBracketsToFolder(
+        batches,
+        folderName,
+        tournament.schedule || null,
+        splitSettings,
+        sponsorLogos,
+        (p) => setClubSigmaProgress(p),
+        { hideTeamMembers: Boolean(tournament.hideTeamMembers) }
+      );
+
+      if (result?.canceled) {
+        toast.info("Đã hủy chọn thư mục xuất PDF.");
+        return;
+      }
+
+      if (!result?.success) {
+        toast.error("Không thể xuất PDF: " + (result?.error || "Lỗi không xác định"));
+        return;
+      }
+
+      const locationNote = result.directoryPath ? ` vào thư mục ${result.directoryPath}` : "";
+      toast.success(`🎉 Đã xuất ${result.fileCount || batches.length} file PDF Sigma${locationNote}!`);
       setShowClubSigmaModal(false);
     } catch (err) {
       toast.error('Không thể xuất PDF: ' + err.message);
@@ -1160,6 +1225,7 @@ export default function TournamentPage() {
     try {
       const result = await downloadAthleteImportTemplate({
         tournamentName: tournament.name,
+        isSchoolTournament: Boolean(tournament.isSchoolTournament),
         events: tournament.categories.map((cat) => ({
           id: cat.id,
           name: cat.name,
@@ -1478,7 +1544,8 @@ export default function TournamentPage() {
               percent: Math.min(99, basePercent + stepPercent),
               label: `[${index + 1}/${selectedGroups.length}] Sàn ${group.mat}: ${progress.label || ''}`,
             });
-          }
+          },
+          { hideTeamMembers: Boolean(tournament.hideTeamMembers) }
         );
         successCount += 1;
       }
@@ -2152,6 +2219,75 @@ export default function TournamentPage() {
           )}
         </div>
 
+        <div
+          style={{
+            background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px',
+            padding: '16px 20px', marginBottom: '20px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '8px' }}>
+            <span style={{ fontSize: '22px' }}>🥋</span>
+            <div>
+              <h4 style={{ margin: 0, fontSize: '15px', color: '#1e293b' }}>Bài quyền bổ sung</h4>
+              <p style={{ margin: '2px 0 0', fontSize: '12px', color: '#64748b' }}>
+                Thêm bài quyền ngoài danh sách 102 bài để Thư ký chọn khi nhập Kata.
+              </p>
+            </div>
+          </div>
+          <textarea
+            className="input"
+            value={additionalKatasDraft}
+            onChange={(event) => setAdditionalKatasDraft(event.target.value)}
+            placeholder={'Nhập mỗi bài một dòng\nVí dụ: Tewaza 1\nTewaza 2'}
+            rows={4}
+            style={{ width: '100%', resize: 'vertical', boxSizing: 'border-box', marginBottom: '8px' }}
+          />
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '12px', color: '#64748b' }}>
+              Có thể ngăn cách bằng dòng mới, dấu phẩy hoặc dấu chấm phẩy. Bài trùng với 102 bài chuẩn sẽ tự được bỏ qua.
+            </span>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              style={{ marginLeft: 'auto', whiteSpace: 'nowrap' }}
+              onClick={handleSaveAdditionalKatas}
+            >
+              💾 Lưu bài quyền bổ sung
+            </button>
+          </div>
+        </div>
+
+        {/* Team Display Settings */}
+        <div
+          style={{
+            background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px',
+            padding: '16px 20px', marginBottom: '20px', display: 'flex', alignItems: 'center', gap: '20px', flexWrap: 'wrap'
+          }}
+        >
+          <label
+            style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', color: '#111827', fontWeight: 600 }}
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(tournament.hideTeamMembers)}
+              onChange={(e) => {
+                dispatch({
+                  type: ACTIONS.UPDATE_TOURNAMENT,
+                  payload: {
+                    id: tournament.id,
+                    hideTeamMembers: e.target.checked,
+                  },
+                });
+              }}
+              style={{ width: '18px', height: '18px', accentColor: '#7c3aed' }}
+            />
+            👥 Nội dung đồng đội: Ẩn tên VĐV, chỉ hiển thị tên đội
+          </label>
+          <span style={{ fontSize: '12px', color: '#64748b', fontStyle: 'italic' }}>
+            💡 Áp dụng cho sơ đồ thi đấu, bảng huy chương và xuất PDF
+          </span>
+        </div>
+
         {/* Dual Combat (LAN Sync) Settings */}
         <div 
           className={activeHint === "lan_sync" ? "hint-pulse" : ""}
@@ -2593,23 +2729,31 @@ export default function TournamentPage() {
                 </select>
               </div>
               <div className="filter-group">
+                <label>Ngày:</label>
+                <select value={filterDate} onChange={e => setFilterDate(e.target.value)} className="filter-select" disabled={!scheduledDates.length}>
+                  <option value="all">Tất cả</option>
+                  {scheduledDates.map((date) => (
+                    <option key={date} value={date}>
+                      {new Date(`${date}T00:00:00`).toLocaleDateString("vi-VN")}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="filter-group">
+                <label>Buổi:</label>
+                <select value={filterSession} onChange={e => setFilterSession(e.target.value)} className="filter-select" disabled={!hasScheduledCategories}>
+                  <option value="all">Tất cả</option>
+                  <option value="morning">☀️ Buổi sáng</option>
+                  <option value="afternoon">🌤️ Buổi chiều</option>
+                </select>
+              </div>
+              <div className="filter-group">
                 <label>VĐV:</label>
                 <select value={filterAthleteCount} onChange={e => setFilterAthleteCount(e.target.value)} className="filter-select">
                   <option value="all">Tất cả</option>
                   <option value="zero">0 VĐV</option>
                 </select>
               </div>
-              {sessions.length > 1 && (
-                <div className="filter-group">
-                  <label>Buổi:</label>
-                  <select value={filterSession} onChange={e => setFilterSession(e.target.value)} className="filter-select">
-                    <option value="all">Tất cả</option>
-                    {sessions.map(s => (
-                      <option key={s} value={s}>{getSessionLabel(s)}</option>
-                    ))}
-                  </select>
-                </div>
-              )}
               <div
                 className="search-filter"
                 onClick={(e) => {
@@ -2626,8 +2770,8 @@ export default function TournamentPage() {
                   onChange={e => setSearchQuery(e.target.value)}
                 />
               </div>
-              {(filterType !== "all" || filterGender !== "all" || filterSession !== "all" || filterAthleteCount !== "all" || searchQuery !== "") && (
-                <button className="btn btn-sm btn-secondary" onClick={() => { setFilterType("all"); setFilterGender("all"); setFilterSession("all"); setFilterAthleteCount("all"); setSearchQuery(""); }}>
+              {(filterType !== "all" || filterGender !== "all" || filterDate !== "all" || filterSession !== "all" || filterAthleteCount !== "all" || searchQuery !== "") && (
+                <button className="btn btn-sm btn-secondary" onClick={() => { setFilterType("all"); setFilterGender("all"); setFilterDate("all"); setFilterSession("all"); setFilterAthleteCount("all"); setSearchQuery(""); }}>
                   ✕ Xóa lọc
                 </button>
               )}
@@ -4215,7 +4359,7 @@ export default function TournamentPage() {
                       </strong>
                     </div>
                     <span style={{ fontSize: '11px', color: '#64748b', background: '#f1f5f9', padding: '2px 8px', borderRadius: '4px' }}>
-                      (Xuất riêng từng file PDF theo CLB)
+                      (Tạo 1 thư mục chứa tất cả file PDF theo CLB)
                     </span>
                   </div>
 

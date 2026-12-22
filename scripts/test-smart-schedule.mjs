@@ -24,6 +24,13 @@ import {
   resetOnboardingState,
   saveOnboardingState,
 } from "../src/services/onboardingService.js";
+import {
+  RESEARCH_LOG_SCHEMA_VERSION,
+  buildMultiRunResearchBundle,
+  buildResearchLogEntry,
+  filterResearchLogs,
+  formatResearchLogFilename,
+} from "../src/services/researchLogService.js";
 import { getCategoryAgeGroupInfo, parseKarateCategory } from "../src/services/scheduleService.js";
 
 function runSolver(payload) {
@@ -272,7 +279,12 @@ test("5. Real OR-Tools CP-SAT (requireCpSat=true): 72-category / 3-mat tournamen
       `Unexpected engine: ${plan.engine}`
     );
     assert.ok(["OPTIMAL", "FEASIBLE"].includes(plan.status));
-    assert.ok(Array.isArray(plan.stages) && plan.stages.length >= 3);
+    // A strict mandatory rule may make CP-SAT reject an otherwise valid
+    // warm-start. Hybrid is allowed to return that independently validated
+    // Greedy plan; only an actual CP-SAT plan has optimization stages.
+    if (plan.engine.startsWith("ortools-cp-sat")) {
+      assert.ok(Array.isArray(plan.stages) && plan.stages.length >= 3);
+    }
     assert.equal(plan.validation.valid, true);
     assert.equal(plan.validation.scheduledCount, 72);
     assert.equal(plan.validation.athleteOverlaps, 0);
@@ -431,4 +443,143 @@ test("11. Onboarding dynamic tours (Quick, Wizard, Result), persistence, and iso
 
   assert.equal(DEMO_PRACTICE_CATEGORIES.length, 8);
   assert.ok(DEMO_PRACTICE_CATEGORIES.every((c) => !c.name.includes("Phú Thọ")));
+});
+
+test("12. Research Log JSON: solverEnvironment, anonymized input, separate method records, filtering, and filename", () => {
+  const res = runSolver({
+    categories: [
+      { id: "c1", name: "Kata Nam", discipline: "kata", duration: 15, matchCount: 3, athletes: ["a1", "a2"], allowedMats: [1, 2] },
+      { id: "c2", name: "Kumite Nam -50kg", discipline: "kumite", duration: 20, matchCount: 4, athletes: ["a1", "a3"], allowedMats: [1, 2] },
+    ],
+    tournamentDays: ["2026-11-29"],
+    matCount: 2,
+    sessionConfig: { morningStart: "08:00", morningEnd: "11:30", afternoonStart: "13:30", afternoonEnd: "17:00", targetEndTime: "16:00" },
+    customEvents: [{ name: "Khai mạc", date: "2026-11-29", time: "09:30", duration: 30, mat: 0 }],
+    requireCpSat: true,
+    maxTimeSeconds: 5,
+  });
+  assert.ok(res.solverEnvironment?.pythonVersion);
+  assert.ok(res.solverEnvironment?.ortoolsVersion);
+
+  const entry = buildResearchLogEntry({
+    runId: "RUN_TEST1",
+    outcome: "success",
+    startedAt: "2026-11-29T08:00:00.000Z",
+    finishedAt: "2026-11-29T08:00:02.000Z",
+    tournamentId: "T_2026",
+    tournamentName: "Giải Test",
+    categories: [
+      { id: "c1", name: "Kata Nam", type: "kata", athletes: [{ id: "REAL_ID_1", name: "Nguyễn Văn A", club: "CLB 1" }, { id: "REAL_ID_2", name: "Trần B", club: "CLB 2" }] },
+      { id: "c2", name: "Kumite Nam -50kg", type: "kumite", athletes: [{ id: "REAL_ID_1", name: "Nguyễn Văn A", club: "CLB 1" }, { id: "REAL_ID_3", name: "Lê C", club: "CLB 3" }] },
+    ],
+    tournamentDays: ["2026-11-29"],
+    matCount: 2,
+    solveResponse: res,
+  });
+
+  assert.equal(entry.schemaVersion, RESEARCH_LOG_SCHEMA_VERSION);
+  assert.ok(entry.methods.greedyBaseline);
+  assert.ok(entry.methods.balanced_time);
+  assert.ok(!JSON.stringify(entry).includes("Nguyễn Văn A"));
+  assert.ok(entry.methods.balanced_time.detailedTimeline.length === 2);
+
+  const fname = formatResearchLogFilename({ tournamentId: "T_2026", startedAt: entry.timestamps.startedAt, runId: "RUN_TEST1" });
+  assert.ok(fname.startsWith("KSPORT_ResearchLog_T_2026_"));
+  assert.ok(fname.endsWith("_RUN_TEST1.json"));
+
+  const filtered = filterResearchLogs([entry], { tournamentId: "T_2026", date: "2026-11-29" });
+  assert.equal(filtered.length, 1);
+  const bundle = buildMultiRunResearchBundle({ logs: filtered });
+  assert.equal(bundle.totalRuns, 1);
+});
+
+test("13. Ablation Study variants (greedy_only, cpsat_no_warmstart, cpsat_warmstart, hybrid_full) & randomSeed", () => {
+  const base = {
+    categories: [
+      { id: "c1", name: "Kata Nam", discipline: "kata", duration: 15, matchCount: 3, athletes: ["a1", "a2"], allowedMats: [1, 2] },
+      { id: "c2", name: "Kumite Nam -50kg", discipline: "kumite", duration: 20, matchCount: 4, athletes: ["a1", "a3"], allowedMats: [1, 2] },
+    ],
+    tournamentDays: ["2026-11-29"],
+    matCount: 2,
+    sessionConfig: { morningStart: "08:00", morningEnd: "11:30", afternoonStart: "13:30", afternoonEnd: "17:00", targetEndTime: "16:00" },
+    requireCpSat: true,
+    maxTimeSeconds: 5,
+    randomSeed: 2026,
+  };
+
+  for (const variant of ["greedy_only", "cpsat_no_warmstart", "cpsat_warmstart", "hybrid_full"]) {
+    const r = runSolver({ ...base, algorithmVariant: variant });
+    assert.equal(r.success, true);
+    assert.equal(r.solverEnvironment.randomSeed, 2026);
+    assert.ok(r.plans.length >= 1);
+  }
+});
+
+test("14. Hệ nâng cao hoàn tất trước hệ phong trào; hạng cân 68+/86+ không phải lứa tuổi", () => {
+  const weight68 = { id: "w68", name: "Kumite cá nhân Nam hạng cân 68+ hệ nâng cao", type: "kumite", athletes: [{ id: "A1" }] };
+  const weight86 = { id: "w86", name: "Kumite cá nhân Nam hạng cân 86+ hệ phong trào", type: "kumite", athletes: [{ id: "A2" }] };
+  assert.equal(getCategoryAgeGroupInfo(weight68).key, "unknown");
+  assert.equal(getCategoryAgeGroupInfo(weight86).key, "unknown");
+
+  const res = runSolver({
+    categories: [
+      { id: "grassroots", name: "Kata Nam hệ phong trào", discipline: "kata", duration: 180, athletes: ["G1"], competitionLevel: "grassroots", phaseGroup: 2000, priorityRank: 1, allowedMats: [1, 2] },
+      { id: "advanced", name: "Kata Nam hệ nâng cao", discipline: "kata", duration: 180, athletes: ["A1"], competitionLevel: "advanced", phaseGroup: 0, priorityRank: 0, allowedMats: [1, 2] },
+    ],
+    tournamentDays: ["2026-12-04", "2026-12-05"],
+    matCount: 2,
+    sessionConfig: { morningStart: "08:00", morningEnd: "11:30", afternoonStart: "13:30", afternoonEnd: "16:00", targetEndTime: "16:00" },
+    competitionLevelOrder: "advanced_before_grassroots",
+    dayAllocationMode: "balanced",
+    requireCpSat: true,
+    multiPlan: false,
+    maxTimeSeconds: 8,
+  });
+  assert.equal(res.success, true, res.message);
+  const schedule = res.plans[0].schedule;
+  const toAbsoluteMinutes = (slot) => res.plans[0].schedule[slot].date === "2026-12-05" ? 1440 + Number(res.plans[0].schedule[slot].time.slice(0, 2)) * 60 + Number(res.plans[0].schedule[slot].time.slice(3)) : Number(res.plans[0].schedule[slot].time.slice(0, 2)) * 60 + Number(res.plans[0].schedule[slot].time.slice(3));
+  assert.ok(toAbsoluteMinutes("advanced") + 180 <= toAbsoluteMinutes("grassroots"));
+  assert.notEqual(schedule.advanced.date, schedule.grassroots.date, "balanced multi-day allocation should use both days for this evenly sized workload");
+});
+
+test("15. Cá nhân hoàn tất trước đồng đội cùng môn và cùng hệ, kể cả khác thảm", () => {
+  const res = runSolver({
+    categories: [
+      { id: "team", name: "Kata đồng đội Nam hệ nâng cao", discipline: "kata", eventType: "team", duration: 20, athletes: ["T1"], competitionLevel: "advanced", phaseGroup: 3, priorityRank: 2, allowedMats: [1, 2] },
+      { id: "individual-m", name: "Kata cá nhân Nam hệ nâng cao", discipline: "kata", eventType: "individual", duration: 20, athletes: ["I1"], competitionLevel: "advanced", phaseGroup: 0, priorityRank: 0, allowedMats: [1, 2] },
+      { id: "individual-f", name: "Kata cá nhân Nữ hệ nâng cao", discipline: "kata", eventType: "individual", duration: 20, athletes: ["I2"], competitionLevel: "advanced", phaseGroup: 0, priorityRank: 1, allowedMats: [1, 2] },
+    ],
+    tournamentDays: ["2026-12-04"],
+    matCount: 2,
+    sessionConfig: { morningStart: "08:00", morningEnd: "11:30", afternoonStart: "13:30", afternoonEnd: "16:00", targetEndTime: "16:00" },
+    intraAgeMode: "required",
+    requireCpSat: true,
+    multiPlan: false,
+    maxTimeSeconds: 8,
+  });
+  assert.equal(res.success, true, res.message);
+  const schedule = res.plans[0].schedule;
+  const toMinutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+  const latestIndividualEnd = Math.max(toMinutes(schedule["individual-m"].time) + 20, toMinutes(schedule["individual-f"].time) + 20);
+  assert.ok(latestIndividualEnd <= toMinutes(schedule.team.time));
+});
+
+test("16. Có thể bắt buộc hệ phong trào hoàn tất trước hệ nâng cao", () => {
+  const res = runSolver({
+    categories: [
+      { id: "advanced", name: "Kata Nam hệ nâng cao", discipline: "kata", duration: 90, athletes: ["A1"], competitionLevel: "advanced", phaseGroup: 2000, priorityRank: 1, allowedMats: [1, 2] },
+      { id: "grassroots", name: "Kata Nam hệ phong trào", discipline: "kata", duration: 90, athletes: ["G1"], competitionLevel: "grassroots", phaseGroup: 0, priorityRank: 0, allowedMats: [1, 2] },
+    ],
+    tournamentDays: ["2026-12-04"],
+    matCount: 2,
+    sessionConfig: { morningStart: "08:00", morningEnd: "11:30", afternoonStart: "13:30", afternoonEnd: "16:00", targetEndTime: "16:00" },
+    competitionLevelOrder: "grassroots_before_advanced",
+    requireCpSat: true,
+    multiPlan: false,
+    maxTimeSeconds: 8,
+  });
+  assert.equal(res.success, true, res.message);
+  const schedule = res.plans[0].schedule;
+  const toMinutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+  assert.ok(toMinutes(schedule.grassroots.time) + 90 <= toMinutes(schedule.advanced.time));
 });

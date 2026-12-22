@@ -147,10 +147,15 @@ export default function CertificateBatchPage() {
     if (!printableSelected.length) return toast.error("Chỉ có thể xác nhận các nội dung đã xuất file.");
     const printedAt = new Date().toISOString();
     const next = { ...printedRecords };
+    const nextPrintedResults = { ...(tournament.printedResults || {}) };
     printableSelected.forEach((row) => {
       next[row.id] = { printedAt, fingerprint: getCertificateCategoryFingerprint(tournament, row.id) };
+      nextPrintedResults[row.id] = true;
     });
-    updateTournament({ certificatePrintedCategories: next });
+    updateTournament({
+      certificatePrintedCategories: next,
+      printedResults: nextPrintedResults,
+    });
     toast.success(`Đã xác nhận in thực tế ${printableSelected.length} nội dung.`);
   };
 

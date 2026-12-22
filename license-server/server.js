@@ -8,7 +8,7 @@ const crypto = require("crypto");
 const { Pool } = require("pg");
 const nodemailer = require("nodemailer");
 const bcrypt = require("bcryptjs");
-const { createPublicTournamentData, filterPublicRanking, publicId } = require("./public-data");
+const { createPublicAthleteSourceMap, createPublicTournamentData, filterPublicRanking, publicId } = require("./public-data");
 const { getR2Config, presignR2 } = require("./r2-storage");
 
 // Load the same on-disk configuration in every PM2 cluster worker. PM2 can
@@ -2193,8 +2193,131 @@ app.post("/api/license/smart-schedule", authMiddleware, async (req, res) => {
  */
 let activeSmartScheduleSolvers = 0;
 const MAX_CONCURRENT_SMART_SOLVERS = 2;
+const SUPPORTED_RESEARCH_VARIANTS = [
+  "greedy_only",
+  "cpsat_no_warmstart",
+  "cpsat_warmstart",
+  "hybrid_full",
+];
 
-app.post("/api/smart-schedule/solve", cloudLicenseMiddleware, async (req, res) => {
+const isLocalResearchRequest = (req) => {
+  const host = String(req.hostname || "").toLowerCase();
+  const ip = String(req.ip || req.socket?.remoteAddress || "");
+  const isLocalHost = host === "localhost" || host === "127.0.0.1" || host === "::1";
+  const isLocalIp = ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1" || ip === "";
+  return isLocalHost && isLocalIp;
+};
+
+const smartScheduleSolveAuthMiddleware = (req, res, next) => {
+  if (req.body?.researchMode === true && isLocalResearchRequest(req)) {
+    req.cloudLicense = {
+      id: "local-research",
+      machineId: String(req.headers["x-k-sport-machine"] || "local-research"),
+      activatedMachines: [],
+      smartScheduleEnabled: true,
+      isLocalResearch: true,
+    };
+    return next();
+  }
+  return cloudLicenseMiddleware(req, res, next);
+};
+
+app.get("/api/smart-schedule/research-health", async (req, res) => {
+  const fs = require("fs");
+  const { spawn } = require("child_process");
+  const solverPath = path.join(__dirname, "smart_schedule_solver.py");
+  const solverExists = fs.existsSync(solverPath);
+  const pythonBin = process.env.KSPORT_PYTHON_BIN || (process.platform === "win32" ? "python" : "python3");
+  const isLocal = isLocalResearchRequest(req);
+
+  const probe = await new Promise((resolve) => {
+    const child = spawn(
+      pythonBin,
+      [
+        "-c",
+        "import json, sys; info={'pythonVersion': sys.version.split()[0]}; " +
+          "import importlib.util; spec=importlib.util.find_spec('ortools'); " +
+          "info['ortoolsAvailable']=spec is not None; " +
+          "\nif spec is not None:\n import ortools; info['ortoolsVersion']=getattr(ortools, '__version__', 'unknown')\n" +
+          "print(json.dumps(info))",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] }
+    );
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve({ ok: false, errorCode: "PYTHON_TIMEOUT", message: "Kiểm tra Python quá thời gian." });
+    }, 8000);
+    child.stdout.on("data", (d) => { stdout += d.toString(); });
+    child.stderr.on("data", (d) => { stderr += d.toString(); });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, errorCode: "PYTHON_UNAVAILABLE", message: err.message });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        return resolve({ ok: false, errorCode: "PYTHON_ERROR", message: stderr.trim() || `Python exited with code ${code}` });
+      }
+      try {
+        resolve({ ok: true, data: JSON.parse(stdout.trim()) });
+      } catch {
+        resolve({ ok: false, errorCode: "PYTHON_PARSE_ERROR", message: stdout.trim() || "Không đọc được thông tin Python." });
+      }
+    });
+  });
+
+  if (!probe.ok) {
+    return res.status(503).json({
+      success: false,
+      status: "error",
+      errorCode: probe.errorCode,
+      service: "ksport-smart-schedule-research",
+      schemaVersion: "ksport-research-log-v1",
+      port: Number(PORT),
+      isLocal,
+      pythonAvailable: false,
+      ortoolsAvailable: false,
+      solverExists,
+      supportedVariants: SUPPORTED_RESEARCH_VARIANTS,
+      message: `Không thể khởi chạy Python (${pythonBin}): ${probe.message}`,
+    });
+  }
+
+  const ortoolsAvailable = Boolean(probe.data?.ortoolsAvailable);
+  const ok = solverExists && ortoolsAvailable;
+  return res.status(ok ? 200 : 503).json({
+    success: ok,
+    status: ok ? "ok" : "degraded",
+    errorCode: !solverExists ? "SOLVER_MISSING" : (!ortoolsAvailable ? "ORTOOLS_UNAVAILABLE" : null),
+    service: "ksport-smart-schedule-research",
+    schemaVersion: "ksport-research-log-v1",
+    port: Number(PORT),
+    isLocal,
+    pythonAvailable: true,
+    pythonVersion: probe.data?.pythonVersion || null,
+    ortoolsAvailable,
+    ortoolsVersion: probe.data?.ortoolsVersion || null,
+    solverExists,
+    supportedVariants: SUPPORTED_RESEARCH_VARIANTS,
+    supportedStrategies: [
+      "balanced_time",
+      "earliest_finish",
+      "organization_priority",
+      "athlete_experience",
+      "minimal_disruption",
+    ],
+    maxTimeSeconds: isLocal ? 300 : 120,
+    message: ok
+      ? "Máy chủ nghiên cứu sẵn sàng (Python + OR-Tools CP-SAT)."
+      : !solverExists
+        ? "Thiếu tệp smart_schedule_solver.py trên máy chủ."
+        : "Python chưa cài đặt thư viện ortools.",
+  });
+});
+
+app.post("/api/smart-schedule/solve", smartScheduleSolveAuthMiddleware, async (req, res) => {
   const {
     categories = [],
     tournamentDays = [],
@@ -2207,10 +2330,15 @@ app.post("/api/smart-schedule/solve", cloudLicenseMiddleware, async (req, res) =
     maxTimeSeconds = 30,
     kataMode = "per_mat_kata_first",
     intraAgeMode = "preferred",
+    competitionLevelOrder = "advanced_before_grassroots",
+    dayAllocationMode = "balanced",
     strictTargetEndTime = false,
     daySessionConfigs = null,
     matOperatingWindows = null,
     selectedStrategies = null,
+    randomSeed = 0,
+    algorithmVariant = "hybrid_full",
+    researchMode = false,
     multiPlan = true,
     requireCpSat = false,
     previewOnly = false,
@@ -2240,10 +2368,22 @@ app.post("/api/smart-schedule/solve", cloudLicenseMiddleware, async (req, res) =
     });
   }
 
+  const normalizedVariant = String(algorithmVariant || "hybrid_full").trim();
+  const canonicalVariant = normalizedVariant === "cpsat_with_warmstart" ? "cpsat_warmstart" : normalizedVariant;
+  if (!SUPPORTED_RESEARCH_VARIANTS.includes(canonicalVariant)) {
+    return res.status(400).json({
+      success: false,
+      errorCode: "UNSUPPORTED_ALGORITHM_VARIANT",
+      message: `Biến thể thuật toán không được hỗ trợ: ${normalizedVariant}. Hỗ trợ: ${SUPPORTED_RESEARCH_VARIANTS.join(", ")}`,
+    });
+  }
+
   const { spawn } = require("child_process");
   const solverPath = path.join(__dirname, "smart_schedule_solver.py");
   const pythonBin = process.env.KSPORT_PYTHON_BIN || (process.platform === "win32" ? "python" : "python3");
-  const boundedSeconds = Math.max(2, Math.min(120, Number(maxTimeSeconds) || 30));
+  const isLocalResearch = Boolean(researchMode) && isLocalResearchRequest(req);
+  const maxAllowedSec = isLocalResearch ? 300 : 120;
+  const boundedSeconds = Math.max(2, Math.min(maxAllowedSec, Number(maxTimeSeconds) || 30));
 
   const solverInput = JSON.stringify({
     categories: categories.slice(0, 400),
@@ -2257,10 +2397,14 @@ app.post("/api/smart-schedule/solve", cloudLicenseMiddleware, async (req, res) =
     maxTimeSeconds: boundedSeconds,
     kataMode,
     intraAgeMode,
+    competitionLevelOrder,
+    dayAllocationMode,
     strictTargetEndTime: Boolean(strictTargetEndTime),
     daySessionConfigs: daySessionConfigs && typeof daySessionConfigs === "object" ? daySessionConfigs : null,
     matOperatingWindows: matOperatingWindows && typeof matOperatingWindows === "object" ? matOperatingWindows : null,
     selectedStrategies: Array.isArray(selectedStrategies) ? selectedStrategies : null,
+    randomSeed: Number(randomSeed) || 0,
+    algorithmVariant: canonicalVariant,
     workers: 2,
     multiPlan: Boolean(multiPlan),
     requireCpSat: Boolean(requireCpSat),
@@ -2275,28 +2419,28 @@ app.post("/api/smart-schedule/solve", cloudLicenseMiddleware, async (req, res) =
       const timeoutMs = (boundedSeconds + 15) * 1000;
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
-        reject(new Error("Smart Schedule Solver quá thời gian xử lý"));
+        reject(Object.assign(new Error("Smart Schedule Solver quá thời gian xử lý"), { errorCode: "SOLVER_TIMEOUT" }));
       }, timeoutMs);
 
-      req.on("close", () => {
-        if (!child.killed) child.kill("SIGTERM");
+      res.on("close", () => {
+        if (!res.writableEnded && !child.killed) child.kill("SIGTERM");
       });
 
       child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
       child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
       child.on("error", (err) => {
         clearTimeout(timer);
-        reject(err);
+        reject(Object.assign(new Error(`Lỗi khởi chạy Python solver: ${err.message}`), { errorCode: "PYTHON_PROCESS_ERROR" }));
       });
       child.on("close", (code) => {
         clearTimeout(timer);
         if (code !== 0) {
-          return reject(new Error(stderr || `Solver exited with code ${code}`));
+          return reject(Object.assign(new Error(stderr || `Solver exited with code ${code}`), { errorCode: "PYTHON_PROCESS_ERROR" }));
         }
         try {
           resolve(JSON.parse(stdout));
         } catch {
-          reject(new Error("Không đọc được kết quả từ Smart Schedule Solver"));
+          reject(Object.assign(new Error("Không đọc được kết quả từ Smart Schedule Solver"), { errorCode: "RESPONSE_SCHEMA_MISMATCH" }));
         }
       });
       child.stdin.write(solverInput);
@@ -2306,11 +2450,13 @@ app.post("/api/smart-schedule/solve", cloudLicenseMiddleware, async (req, res) =
     if (!solved?.success) {
       return res.json({
         success: false,
+        errorCode: solved?.errorCode || null,
         solverStatus: solved?.solverStatus || "INFEASIBLE",
         diagnosis: solved?.diagnosis || null,
         lowerBounds: solved?.lowerBounds || null,
         hasOrtools: solved?.hasOrtools,
         elapsedMs: solved?.elapsedMs,
+        solverEnvironment: solved?.solverEnvironment || null,
         greedyBaseline: solved?.greedyBaseline || null,
         manualBaseline: solved?.manualBaseline || null,
         message: solved?.message || "Không tìm được lịch hợp lệ với các ràng buộc hiện tại.",
@@ -2344,13 +2490,18 @@ app.post("/api/smart-schedule/solve", cloudLicenseMiddleware, async (req, res) =
       solverStatus: solved.solverStatus,
       elapsedMs: solved.elapsedMs,
       lowerBounds: solved.lowerBounds || null,
+      solverEnvironment: solved.solverEnvironment || null,
       plans: solved.plans || [],
       greedyBaseline: solved.greedyBaseline || null,
       manualBaseline: solved.manualBaseline || null,
     });
   } catch (err) {
     console.error("Smart Schedule solve error:", err);
-    return res.status(500).json({ success: false, message: err.message || "Lỗi máy chủ Smart Schedule" });
+    return res.status(500).json({
+      success: false,
+      errorCode: err.errorCode || "SOLVER_ERROR",
+      message: err.message || "Lỗi máy chủ Smart Schedule",
+    });
   } finally {
     activeSmartScheduleSolvers = Math.max(0, activeSmartScheduleSolvers - 1);
   }
@@ -2489,7 +2640,7 @@ const publicReadMiddleware = (req, res, next) => {
 
 const loadPublicData = async () => {
   const result = await pool.query(`
-    SELECT id, name, start_date, end_date, location, backup_data, summary, public_data
+    SELECT id, name, start_date, end_date, location, backup_data, summary, public_data, last_synced_at
     FROM cloud_tournaments
     WHERE is_public = TRUE AND public_data IS NOT NULL
     ORDER BY last_synced_at DESC
@@ -2499,7 +2650,7 @@ const loadPublicData = async () => {
     // added safe fields (event date and computed match statistics) available
     // for already-public tournaments without requiring a second sync.
     if (row.backup_data) {
-      return createPublicTournamentData({
+      const dataset = createPublicTournamentData({
         tournamentId: row.id,
         tournamentName: row.name,
         startDate: row.start_date,
@@ -2508,8 +2659,22 @@ const loadPublicData = async () => {
         backupData: row.backup_data,
         summary: row.summary,
       });
+      Object.defineProperty(dataset, "__athleteAliases", {
+        value: row.summary?.publicAthleteAliases || {},
+        enumerable: false,
+      });
+      Object.defineProperty(dataset, "__syncedAt", { value: row.last_synced_at?.toISOString?.() || row.last_synced_at || null, enumerable: false });
+      return dataset;
     }
-    return row.public_data;
+    const dataset = row.public_data;
+    if (dataset && typeof dataset === "object") {
+      Object.defineProperty(dataset, "__athleteAliases", {
+        value: row.summary?.publicAthleteAliases || {},
+        enumerable: false,
+      });
+      Object.defineProperty(dataset, "__syncedAt", { value: row.last_synced_at?.toISOString?.() || row.last_synced_at || null, enumerable: false });
+    }
+    return dataset;
   }).filter(Boolean);
 };
 
@@ -2523,11 +2688,51 @@ const refreshEventStatus = (event) => {
   return { ...event, status };
 };
 
+// Desktop can retain one registration record for an individual's event and a
+// second record for their team event.  The public directory is person-based,
+// so collapse only that narrow pairing within the same event and club.
+const publicDirectoryLookup = (value) => String(value || "")
+  .normalize("NFD")
+  .replace(/[\u0300-\u036f]/g, "")
+  .replace(/[đĐ]/g, "d")
+  .toLowerCase()
+  .replace(/\s+/g, " ")
+  .trim();
+
+const mergePublicAthleteDirectoryRecords = (items) => {
+  const groups = new Map();
+  for (const item of items) {
+    const key = [item?.eventId || item?.eventSlug, publicDirectoryLookup(item?.club), publicDirectoryLookup(item?.name)].join("\u001f");
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  return [...groups.values()].flatMap((records) => {
+    const isTeam = (item) => /\b(dong doi|team|teams)\b/.test(publicDirectoryLookup(item?.category));
+    const individual = records.filter((item) => !isTeam(item));
+    const team = records.filter(isTeam);
+    if (records.length < 2 || individual.length === 0 || team.length === 0) return records;
+    const primary = individual[0];
+    const categories = [...new Set(records.map((item) => item.category).filter(Boolean))];
+    const totalMatches = records.reduce((sum, item) => sum + (Number(item?.totalMatches) || 0), 0);
+    const wins = records.reduce((sum, item) => sum + (Number(item?.wins) || 0), 0);
+    const medalRecord = records.find((item) => item?.publicResult);
+    return [{
+      ...primary,
+      category: categories.join(" · "),
+      totalMatches,
+      wins,
+      winRate: totalMatches > 0 ? Math.round((wins / totalMatches) * 1000) / 10 : null,
+      ...(medalRecord?.publicResult ? { publicResult: medalRecord.publicResult } : {}),
+    }];
+  });
+};
+
 const publicCollection = (field, transform = (item) => item) => async (req, res) => {
   try {
     const datasets = await loadPublicData();
     let items = datasets.flatMap((dataset) => Array.isArray(dataset?.[field]) ? dataset[field] : []).map(transform);
     if (field === "athletes" && items.length) {
+      items = mergePublicAthleteDirectoryRecords(items);
       const ids = items.map((item) => item.id).filter(Boolean);
       const media = await pool.query(
         "SELECT public_athlete_id FROM athlete_media WHERE is_public = TRUE AND public_athlete_id = ANY($1::text[])",
@@ -2869,6 +3074,117 @@ app.get("/api/public/events/:slug", publicReadMiddleware, async (req, res) => {
   }
 });
 
+app.get("/api/public/events/:slug/statistics", publicReadMiddleware, async (req, res) => {
+  try {
+    const dataset = (await loadPublicData()).find((item) => item?.event?.slug === req.params.slug);
+    if (!dataset) return res.status(404).json({ message: "KhÃ´ng tÃ¬m tháº¥y giáº£i Ä‘áº¥u" });
+    res.set("Cache-Control", "public, max-age=15, stale-while-revalidate=60");
+    return res.json(dataset.statistics || { source: "desktop", delegation: { rows: [], totals: {} }, fees: { settings: {}, rows: [], totals: {} } });
+  } catch {
+    return res.status(500).json({ message: "KhÃ´ng thá»ƒ táº£i thá»‘ng kÃª giáº£i Ä‘áº¥u" });
+  }
+});
+
+app.get("/api/public/events/:slug/medal-tally", publicReadMiddleware, async (req, res) => {
+  try {
+    const dataset = (await loadPublicData()).find((item) => item?.event?.slug === req.params.slug);
+    if (!dataset) return res.status(404).json({ message: "KhÃ´ng tÃ¬m tháº¥y giáº£i Ä‘áº¥u" });
+    const type = ["kata", "kumite"].includes(String(req.query?.type || "").toLowerCase())
+      ? String(req.query.type).toLowerCase()
+      : "all";
+    const gender = ["male", "female"].includes(String(req.query?.gender || "").toLowerCase())
+      ? String(req.query.gender).toLowerCase()
+      : "all";
+    const tally = dataset.statistics?.medalTally;
+    if (!tally) return res.status(404).json({ message: "Desktop chÆ°a Ä‘á»“ng bá»™ báº£ng tá»•ng sáº¯p huy chÆ°Æ¡ng cho giáº£i nÃ y" });
+    const rows = type === "all" && gender === "all"
+      ? tally.rows
+      : tally.byFilter?.[`${type}:${gender}`] || [];
+    res.set("Cache-Control", "no-store");
+    return res.json({ rows, updatedAt: dataset.__syncedAt || null, source: "desktop" });
+  } catch (err) {
+    console.error("Public API medal tally error:", err);
+    return res.status(500).json({ message: "KhÃ´ng thá»ƒ táº£i báº£ng tá»•ng sáº¯p huy chÆ°Æ¡ng" });
+  }
+});
+
+const normalizeBtcScope = (value) => String(value || "").trim().toLocaleLowerCase("vi");
+
+async function verifyBtcPortalSession(req, event) {
+  const sessionCookie = String(req.headers["x-ksport-web-session"] || "").trim();
+  if (!sessionCookie || sessionCookie.length > 12_000) return null;
+  // k-sport.net redirects to the canonical www host. Calling the canonical
+  // host directly preserves the BTC session cookie during server-to-server
+  // verification instead of losing it on that cross-origin redirect.
+  const webOrigin = String(process.env.KSPORT_WEB_ORIGIN || "https://www.k-sport.net").replace(/\/$/, "");
+  try {
+    const response = await fetch(`${webOrigin}/api/internal/btc-session`, {
+      headers: { Cookie: sessionCookie, Accept: "application/json" },
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (!response.ok) return null;
+    const session = await response.json();
+    if (!session?.authorized || (session.role !== "admin" && session.role !== "btc")) return null;
+    if (session.role === "admin") return session;
+    const scope = normalizeBtcScope(session.tournamentId);
+    if (!scope) return null;
+    return scope === normalizeBtcScope(event.slug) || scope === normalizeBtcScope(event.name) ? session : null;
+  } catch {
+    return null;
+  }
+}
+
+// The website can change only this operational flag. The request is verified
+// by the website itself, then scoped again to the published tournament here.
+// This avoids exposing any desktop backup data to browsers.
+app.patch("/api/public/events/:slug/fees/payment", async (req, res) => {
+  const club = String(req.body?.club || "").trim();
+  const isPaid = req.body?.isPaid;
+  if (!club || club.length > 300 || typeof isPaid !== "boolean") {
+    return res.status(400).json({ message: "Dữ liệu tình trạng lệ phí không hợp lệ" });
+  }
+  try {
+    const records = await pool.query(`
+      SELECT id, name, start_date, end_date, location, backup_data, summary
+      FROM cloud_tournaments
+      WHERE is_public = TRUE AND public_data IS NOT NULL
+    `);
+    const row = records.rows.find((item) => {
+      const dataset = createPublicTournamentData({
+        tournamentId: item.id, tournamentName: item.name, startDate: item.start_date,
+        endDate: item.end_date, location: item.location, backupData: item.backup_data || {}, summary: item.summary || {},
+      });
+      return dataset?.event?.slug === req.params.slug;
+    });
+    if (!row) return res.status(404).json({ message: "Không tìm thấy giải đấu" });
+    const dataset = createPublicTournamentData({
+      tournamentId: row.id, tournamentName: row.name, startDate: row.start_date,
+      endDate: row.end_date, location: row.location, backupData: row.backup_data || {}, summary: row.summary || {},
+    });
+    if (!await verifyBtcPortalSession(req, dataset.event)) {
+      return res.status(403).json({ message: "Bạn không có quyền cập nhật lệ phí của giải này" });
+    }
+    const feeRows = Array.isArray(row.summary?.feeStatistics?.rows) ? row.summary.feeStatistics.rows : [];
+    if (!feeRows.some((item) => String(item?.club || "").trim() === club)) {
+      return res.status(404).json({ message: "Không tìm thấy đơn vị trong bảng lệ phí" });
+    }
+    const nextSummary = {
+      ...(row.summary || {}),
+      feePayments: { ...(row.summary?.feePayments || {}), [club]: isPaid },
+      feePaymentUpdatedAt: { ...(row.summary?.feePaymentUpdatedAt || {}), [club]: Date.now() },
+      feeStatistics: {
+        ...(row.summary?.feeStatistics || {}),
+        rows: feeRows.map((item) => String(item?.club || "").trim() === club ? { ...item, isPaid } : item),
+      },
+    };
+    await pool.query("UPDATE cloud_tournaments SET summary = $1::jsonb, last_synced_at = NOW() WHERE id = $2", [JSON.stringify(nextSummary), row.id]);
+    return res.json({ success: true, isPaid });
+  } catch (err) {
+    console.error("Public BTC fee update error:", err);
+    return res.status(500).json({ message: "Không thể cập nhật trạng thái lệ phí" });
+  }
+});
+
 // Trang Lịch thi đấu cần hiển thị cả lịch sắp tới lẫn lịch sử của các ngày
 // đã thi. API kết quả vẫn giữ riêng để phục vụ trang Kết quả/xếp hạng.
 app.get("/api/public/schedule", publicReadMiddleware, async (req, res) => {
@@ -3115,9 +3431,18 @@ app.get("/api/public/athletes", publicReadMiddleware, publicCollection("athletes
 app.get("/api/public/athletes/:id", publicReadMiddleware, async (req, res) => {
   try {
     const targetId = String(req.params.id || "").trim();
-    const athlete = (await loadPublicData())
+    const datasets = await loadPublicData();
+    let athlete = datasets
       .flatMap((dataset) => dataset.athletes || [])
       .find((item) => item.id === targetId || (item.athleteCode && item.athleteCode.toUpperCase() === targetId.toUpperCase()));
+    if (!athlete) {
+      for (const dataset of datasets) {
+        const resolvedId = dataset.__athleteAliases?.[targetId];
+        if (!resolvedId) continue;
+        athlete = (dataset.athletes || []).find((item) => item.id === resolvedId);
+        if (athlete) break;
+      }
+    }
     if (!athlete) return res.status(404).json({ message: "Không tìm thấy vận động viên" });
     const media = await pool.query(
       "SELECT 1 FROM athlete_media WHERE public_athlete_id = $1 AND is_public = TRUE LIMIT 1",
@@ -3179,7 +3504,7 @@ app.post(["/api/cloud-sync/tournament", "/cloud-sync/tournament"], cloudLicenseM
     }
 
     const existing = await pool.query(
-      `SELECT owner_license_id, machine_id, authorized_machine_id
+      `SELECT owner_license_id, machine_id, authorized_machine_id, backup_data, summary
        FROM cloud_tournaments WHERE id = $1`,
       [String(tournamentId)]
     );
@@ -3232,6 +3557,22 @@ app.post(["/api/cloud-sync/tournament", "/cloud-sync/tournament"], cloudLicenseM
     const publicData = isPublic === true
       ? createPublicTournamentData({ tournamentId, tournamentName, startDate, endDate, location, backupData, summary })
       : null;
+    const currentPublicIds = new Set((publicData?.athletes || []).map((athlete) => athlete.id));
+    const previousAliases = current?.summary?.publicAthleteAliases || {};
+    const publicAthleteAliases = Object.fromEntries(
+      Object.entries(previousAliases).filter(([, targetId]) => currentPublicIds.has(targetId)),
+    );
+    if (isPublic === true && current?.backup_data) {
+      const previousIds = createPublicAthleteSourceMap({ tournamentId, backupData: current.backup_data });
+      const nextIds = createPublicAthleteSourceMap({ tournamentId, backupData });
+      for (const [sourceId, previousPublicId] of previousIds) {
+        const nextPublicId = nextIds.get(sourceId);
+        if (nextPublicId && nextPublicId !== previousPublicId) {
+          publicAthleteAliases[previousPublicId] = nextPublicId;
+        }
+      }
+    }
+    const storedSummary = { ...(summary || {}), publicAthleteAliases };
     // Do not allow the desktop client's background sync to restore a heavy
     // backup after the retention job has purged a tournament.
     const endDateOnly = /^\d{4}-\d{2}-\d{2}/.test(String(endDate || ""))
@@ -3286,7 +3627,7 @@ app.post(["/api/cloud-sync/tournament", "/cloud-sync/tournament"], cloudLicenseM
       cloudStatus,
       isPastRetention,
       storedBackupData,
-      summary || {},
+      storedSummary,
       req.cloudLicense.id,
       requestedAuthorizedMachine,
       isPublic === true,
@@ -3365,6 +3706,30 @@ app.get(["/api/cloud-sync/synced-ids", "/cloud-sync/synced-ids"], cloudLicenseMi
     res.json({ success: true, tournaments: result.rows, ids });
   } catch (err) {
     res.status(500).json({ success: false, ids: [], tournaments: [], message: err.message });
+  }
+});
+
+// Desktop pulls this lightweight map before it publishes a tournament. Web
+// payment decisions therefore survive the next Desktop sync instead of being
+// overwritten by an older local snapshot.
+app.get(["/api/cloud-sync/tournament/:id/fee-payments", "/cloud-sync/tournament/:id/fee-payments"], cloudLicenseMiddleware, async (req, res) => {
+  try {
+    const result = await pool.query(
+      "SELECT summary FROM cloud_tournaments WHERE id = $1 AND owner_license_id = $2 LIMIT 1",
+      [String(req.params.id || ""), req.cloudLicense.id],
+    );
+    if (!result.rowCount) return res.status(404).json({ success: false, message: "Không tìm thấy giải đấu" });
+    const summary = result.rows[0].summary || {};
+    const fromRows = Array.isArray(summary?.feeStatistics?.rows)
+      ? Object.fromEntries(summary.feeStatistics.rows.map((row) => [String(row?.club || "").trim(), row?.isPaid === true]).filter(([club]) => club))
+      : {};
+    return res.json({
+      success: true,
+      feePayments: { ...fromRows, ...(summary.feePayments || {}) },
+      feePaymentUpdatedAt: summary?.feePaymentUpdatedAt || {},
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
   }
 });
 

@@ -421,6 +421,7 @@ export function RoleProvider({ children }) {
     return {
       tournamentId: tournamentData?.tournamentId,
       tournamentName: tournamentData?.tournamentName,
+      isSchoolTournament: Boolean(tournamentData?.isSchoolTournament),
       coachName,
       clubName,
       teamLeaderName,

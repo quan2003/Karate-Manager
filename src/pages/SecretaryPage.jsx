@@ -1849,6 +1849,7 @@ function SecretaryPage() {
                           onContextAction={handleContextAction}
                           dragEnabled={false}
                           dimCompleted
+                          hideTeamMembers={Boolean(matchData?.hideTeamMembers)}
                         />
                         {(bracketWithScores?.auxiliaryMatches || []).length > 0 && (
                           <section className="auxiliary-bronze-section">

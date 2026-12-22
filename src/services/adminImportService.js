@@ -194,6 +194,8 @@ function parseExcelFile(content) {
     const birthCol = findColumn(["ngay sinh", "nam sinh", "birth"], 2);
     const genderCol = findColumn(["gioi tinh", "gender"], 3);
     const clubCol = findColumn(["clb", "don vi", "club"], 4);
+    const schoolCol = findOptionalColumn(["truong", "school"]);
+    const classCol = findOptionalColumn(["lop", "class"]);
     const eventCol = findColumn(["noi dung", "event"], 5);
     const weightCol = findColumn(["can nang", "weight", "kg"], 6);
     const teamCol = findColumn(["dong doi"], 7);
@@ -213,6 +215,8 @@ function parseExcelFile(content) {
         birthYear: parseInt(row[birthCol]) || null,
         gender: row[genderCol] === 'Nam' ? 'male' : 'female',
         club: row[clubCol] || '',
+        school: schoolCol >= 0 ? String(row[schoolCol] ?? '').trim() : '',
+        athleteClass: classCol >= 0 ? String(row[classCol] ?? '').trim() : '',
         eventName: row[eventCol] || '',
         weight: row[weightCol] ? parseFloat(row[weightCol]) : undefined,
         isTeam: String(row[teamCol] || '').trim().toLowerCase() === 'có',

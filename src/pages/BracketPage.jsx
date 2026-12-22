@@ -103,7 +103,7 @@ export default function BracketPage() {
   const { id } = useParams();
   const { tournaments, currentTournament, currentCategory } = useTournament();
   const dispatch = useTournamentDispatch();
-  const toast = useToast();
+  const { toast } = useToast();
   const [exporting, setExporting] = useState(false);
   const [showMatchReport, setShowMatchReport] = useState(false);
   const [dragEnabled, setDragEnabled] = useState(true); // Bật drag & drop mặc định
@@ -356,6 +356,7 @@ export default function BracketPage() {
           scheduleInfo: tournament.schedule?.[category.id] || null,
           splitSettings: tournament.splitSettings || null,
           sponsorLogos: tournament.sponsorLogos || null,
+          hideTeamMembers: Boolean(tournament.hideTeamMembers),
         }
       );
     } catch (error) {
@@ -912,6 +913,7 @@ export default function BracketPage() {
             onContextAction={handleContextAction}
             onSwapAthletes={handleSwapAthletes}
             dragEnabled={dragEnabled}
+            hideTeamMembers={Boolean(tournament.hideTeamMembers)}
           />
           {bronzeMode !== BRONZE_MODES.DUAL_BRONZE && (
             <section className="auxiliary-bronze-section">
@@ -986,7 +988,7 @@ export default function BracketPage() {
                               - {champion.club}
                             </span>
                           )}
-                          {isTeamBracket && champion.members && (
+                          {isTeamBracket && !tournament.hideTeamMembers && champion.members && (
                             <span className="medal-club">
                               {" "}
                               (
@@ -1016,7 +1018,7 @@ export default function BracketPage() {
                               - {silverMedalist.club}
                             </span>
                           )}
-                          {isTeamBracket && silverMedalist.members && (
+                          {isTeamBracket && !tournament.hideTeamMembers && silverMedalist.members && (
                             <span className="medal-club">
                               {" "}
                               (
@@ -1046,7 +1048,7 @@ export default function BracketPage() {
                               - {bronzeMedalists[0].club}
                             </span>
                           )}
-                          {isTeamBracket && bronzeMedalists[0].members && (
+                          {isTeamBracket && !tournament.hideTeamMembers && bronzeMedalists[0].members && (
                             <span className="medal-club">
                               {" "}
                               (
@@ -1076,7 +1078,7 @@ export default function BracketPage() {
                               - {bronzeMedalists[1].club}
                             </span>
                           )}
-                          {isTeamBracket && bronzeMedalists[1].members && (
+                          {isTeamBracket && !tournament.hideTeamMembers && bronzeMedalists[1].members && (
                             <span className="medal-club">
                               {" "}
                               (
