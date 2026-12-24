@@ -3215,22 +3215,45 @@ app.get(["/api/public/ranking", "/ranking"], publicReadMiddleware, async (req, r
     return res.status(500).json({ items: [], message: "Không thể tải dữ liệu xếp hạng" });
   }
 });
-const publicNewsRow = (row) => ({
+const resolveRequestOrigin = (req) => {
+  const host = String(req?.get?.("host") || "").trim();
+  if (!host) return "";
+  const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
+  const forwardedProtocol = String(req.headers["x-forwarded-proto"] || req.protocol || (isLocal ? "http" : "https"))
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  const protocol = !isLocal ? "https" : (forwardedProtocol || "http");
+  return `${protocol}://${host}`;
+};
+
+const normalizeContentMediaUrl = (url, req) => {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  const mediaMatch = raw.match(/(\/api\/public\/content-media\/.+)$/);
+  if (mediaMatch && req) {
+    const origin = resolveRequestOrigin(req);
+    if (origin) return `${origin}${mediaMatch[1]}`;
+  }
+  return raw;
+};
+
+const publicNewsRow = (row, req = null) => ({
   slug: row.slug,
   title: row.title,
   category: row.category,
   summary: row.summary,
   body: Array.isArray(row.body) ? row.body : [],
-  image: row.image_url,
+  image: normalizeContentMediaUrl(row.image_url, req),
   publishedAt: String(row.published_at).slice(0, 10),
 });
 
-const publicBannerRow = (row) => ({
+const publicBannerRow = (row, req = null) => ({
   id: row.id,
   eyebrow: row.eyebrow,
   title: row.title,
   description: row.description,
-  image: row.image_url,
+  image: normalizeContentMediaUrl(row.image_url, req),
   primaryLabel: row.primary_label,
   primaryHref: row.primary_href,
   secondaryLabel: row.secondary_label,
@@ -3245,6 +3268,7 @@ const contentImageMimeTypes = new Set(["image/jpeg", "image/png", "image/webp"])
 const contentUrl = (value) => {
   const url = contentText(value, 2000);
   if (!url) return "";
+  if (url.startsWith("/") && !url.startsWith("//")) return url;
   try {
     const parsed = new URL(url);
     return ["http:", "https:"].includes(parsed.protocol) ? parsed.toString() : "";
@@ -3299,8 +3323,7 @@ app.post("/api/admin/content/upload-url", authMiddleware, (req, res) => {
   }
   if (!getR2Config()) return res.status(503).json({ message: "Kho ảnh R2 chưa được cấu hình" });
   const objectKey = `${publicContentImagePrefix}${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}.${athletePhotoExtension(contentType)}`;
-  const forwardedProtocol = String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim();
-  const origin = `${forwardedProtocol}://${req.get("host")}`;
+  const origin = resolveRequestOrigin(req);
   try {
     return res.json({
       success: true,
@@ -3413,18 +3436,95 @@ app.delete("/api/admin/content/banners/:id", authMiddleware, async (req, res) =>
 app.get("/api/public/news", publicReadMiddleware, async (req, res) => {
   try {
     const result = await pool.query("SELECT * FROM public_news WHERE is_published=TRUE ORDER BY published_at DESC, created_at DESC");
-    return res.json({ items: result.rows.map(publicNewsRow) });
+    return res.json({ items: result.rows.map((row) => publicNewsRow(row, req)) });
   } catch (err) {
     return res.status(500).json({ items: [], message: "Không thể tải tin tức" });
   }
 });
 app.get("/api/public/news/:slug", publicReadMiddleware, async (req, res) => {
   const result = await pool.query("SELECT * FROM public_news WHERE slug=$1 AND is_published=TRUE LIMIT 1", [req.params.slug]);
-  return result.rowCount ? res.json(publicNewsRow(result.rows[0])) : res.status(404).json({ message: "Không tìm thấy bài viết" });
+  return result.rowCount ? res.json(publicNewsRow(result.rows[0], req)) : res.status(404).json({ message: "Không tìm thấy bài viết" });
 });
+const bannerEyebrowStatusMap = {
+  "Sắp diễn ra": "GIẢI ĐẤU SẮP DIỄN RA",
+  "Đang diễn ra": "GIẢI ĐẤU ĐANG DIỄN RA",
+  "Đã kết thúc": "GIẢI ĐẤU ĐÃ KẾT THÚC",
+};
+
+const parseDatesFromDescription = (description) => {
+  const text = String(description || "");
+  const fullDates = [...text.matchAll(/(\d{1,2})\/(\d{1,2})\/(\d{4})/g)].map((m) => ({
+    day: Number(m[1]),
+    month: Number(m[2]),
+    year: Number(m[3]),
+  }));
+  if (fullDates.length === 0) return null;
+  const fallbackYear = fullDates[fullDates.length - 1].year;
+  const allPairs = [...text.matchAll(/(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?/g)].map((m) => {
+    const y = m[3] ? Number(m[3]) : fallbackYear;
+    return `${y}-${String(Number(m[2])).padStart(2, "0")}-${String(Number(m[1])).padStart(2, "0")}`;
+  });
+  return {
+    startDate: allPairs[0],
+    endDate: allPairs[allPairs.length - 1],
+  };
+};
+
+const resolveDynamicBannerRow = (row, events, req) => {
+  const banner = publicBannerRow(row, req);
+  const currentEyebrow = String(banner.eyebrow || "").trim().toUpperCase();
+  const isStatusEyebrow =
+    currentEyebrow.includes("SẮP DIỄN RA") ||
+    currentEyebrow.includes("ĐANG DIỄN RA") ||
+    currentEyebrow.includes("ĐÃ KẾT THÚC");
+  if (!isStatusEyebrow) {
+    return banner;
+  }
+
+  const normalizedBannerTitle = publicDirectoryLookup(banner.title);
+  const href = String(banner.primaryHref || "");
+  const matchedEvent = Array.isArray(events)
+    ? events.find((ev) => {
+        const slug = String(ev?.slug || "").trim();
+        const id = String(ev?.id || "").trim();
+        if (slug && href.includes(slug)) return true;
+        if (id && href.includes(id)) return true;
+        return normalizedBannerTitle && publicDirectoryLookup(ev?.name) === normalizedBannerTitle;
+      })
+    : null;
+
+  if (matchedEvent) {
+    const refreshed = refreshEventStatus(matchedEvent);
+    const dynamicEyebrow = bannerEyebrowStatusMap[refreshed.status];
+    return dynamicEyebrow ? { ...banner, eyebrow: dynamicEyebrow } : banner;
+  }
+
+  const parsedRange = parseDatesFromDescription(banner.description);
+  if (parsedRange) {
+    const today = new Date().toISOString().slice(0, 10);
+    const status =
+      parsedRange.startDate && today < parsedRange.startDate
+        ? "Sắp diễn ra"
+        : parsedRange.endDate && today > parsedRange.endDate
+          ? "Đã kết thúc"
+          : "Đang diễn ra";
+    const dynamicEyebrow = bannerEyebrowStatusMap[status];
+    return dynamicEyebrow ? { ...banner, eyebrow: dynamicEyebrow } : banner;
+  }
+
+  return banner;
+};
+
 app.get("/api/public/banners", publicReadMiddleware, async (req, res) => {
   const result = await pool.query("SELECT * FROM public_banners WHERE is_published=TRUE ORDER BY position ASC, created_at ASC");
-  return res.json({ items: result.rows.map(publicBannerRow) });
+  let events = [];
+  try {
+    const datasets = await loadPublicData();
+    events = datasets.flatMap((d) => (Array.isArray(d?.events) ? d.events : []));
+  } catch {
+    events = [];
+  }
+  return res.json({ items: result.rows.map((row) => resolveDynamicBannerRow(row, events, req)) });
 });
 
 app.get("/api/public/athletes", publicReadMiddleware, publicCollection("athletes"));

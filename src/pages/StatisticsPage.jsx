@@ -347,7 +347,7 @@ export default function StatisticsPage() {
           ...a,
           categoryName: cat.name,
           categoryId: cat.id,
-          isTeam: a.isTeam || cat.isTeam,
+          isTeam: Boolean(a.isTeam || cat.isTeam || isTeamCategoryMeta(cat)),
         });
       });
     });
@@ -3620,6 +3620,9 @@ export default function StatisticsPage() {
     );
     const wb = XLSX.utils.book_new();
     const clubAthleteData = [];
+    const hasAnyTeam = delegations.some((d) =>
+      dedupeRegistrationEntries(getAllAthletes().filter((a) => a.club?.trim() === d.club)).some((a) => a.isTeam)
+    );
     delegations.forEach((d) => {
       const allAth = dedupeRegistrationEntries(getAllAthletes().filter((a) => a.club?.trim() === d.club));
       allAth.forEach((a, i) => {
@@ -3630,6 +3633,7 @@ export default function StatisticsPage() {
           "Giới tính": a.gender === "male" ? "Nam" : (a.gender === "female" ? "Nữ" : "—"),
           ...(isSchoolTournament ? { Trường: a.school || "", Lớp: a.athleteClass || a.className || "" } : {}),
           "Hạng mục": a.categoryName,
+          ...(hasAnyTeam ? { "Mã đội": a.isTeam ? (a.teamCode || "") : "" } : {}),
           "Cân nặng": a.weight || "",
         });
       });
@@ -3642,6 +3646,7 @@ export default function StatisticsPage() {
       { wch: 10 },
       ...(isSchoolTournament ? [{ wch: 24 }, { wch: 12 }] : []),
       { wch: 30 },
+      ...(hasAnyTeam ? [{ wch: 12 }] : []),
       { wch: 10 },
     ];
     XLSX.utils.book_append_sheet(wb, ws, "VĐV theo CLB");
@@ -3694,6 +3699,7 @@ export default function StatisticsPage() {
       const allAth = dedupeRegistrationEntries(getAllAthletes().filter((a) => a.club?.trim() === d.club));
       const uniqueAthleteCount = new Set(allAth.map(getAthleteIdentityKey)).size;
       if (allAth.length === 0) return;
+      const hasTeamEvent = allAth.some((a) => a.isTeam);
       htmlContent += `
         <div style="margin-bottom:20px;">
           <h3 style="margin:0 0 10px 0;font-size:16px;display:flex;justify-content:space-between;page-break-after:avoid;">
@@ -3708,6 +3714,7 @@ export default function StatisticsPage() {
                 <th style="border:1px solid #000;padding:6px;width:80px;">Giới tính</th>
                 ${isSchoolTournament ? '<th style="border:1px solid #000;padding:6px;text-align:left;">Trường</th><th style="border:1px solid #000;padding:6px;width:70px;">Lớp</th>' : ""}
                 <th style="border:1px solid #000;padding:6px;text-align:left;">Hạng mục</th>
+                ${hasTeamEvent ? '<th style="border:1px solid #000;padding:6px;width:72px;">Mã đội</th>' : ""}
                 <th style="border:1px solid #000;padding:6px;width:80px;">Cân nặng</th>
               </tr>
             </thead>
@@ -3729,6 +3736,7 @@ export default function StatisticsPage() {
                   <td style="border:1px solid #000;padding:6px;">${
                     a.categoryName
                   }</td>
+                  ${hasTeamEvent ? `<td style="border:1px solid #000;padding:6px;text-align:center;">${a.isTeam ? escapeHtml(a.teamCode || "-") : ""}</td>` : ""}
                   <td style="border:1px solid #000;padding:6px;text-align:center;">${
                     a.weight ? a.weight + "kg" : ""
                   }</td>
@@ -3810,12 +3818,14 @@ export default function StatisticsPage() {
     setClubBatchExport({ type: "excel", current: 0, total: clubData.length });
     try {
       const files = clubData.map(({ delegation, athletes }, index) => {
+        const hasTeamEvent = athletes.some((athlete) => athlete.isTeam);
         const rows = athletes.map((athlete, athleteIndex) => ({
           STT: athleteIndex + 1,
           "Họ tên VĐV": athlete.name,
           "Giới tính": athlete.gender === "male" ? "Nam" : athlete.gender === "female" ? "Nữ" : "—",
           ...(isSchoolTournament ? { Trường: athlete.school || "", Lớp: athlete.athleteClass || athlete.className || "" } : {}),
           "Hạng mục": athlete.categoryName,
+          ...(hasTeamEvent ? { "Mã đội": athlete.isTeam ? (athlete.teamCode || "") : "" } : {}),
           "Cân nặng": athlete.weight || "",
         }));
         const worksheet = XLSX.utils.json_to_sheet(rows);
@@ -3825,6 +3835,7 @@ export default function StatisticsPage() {
           { wch: 12 },
           ...(isSchoolTournament ? [{ wch: 24 }, { wch: 12 }] : []),
           { wch: 36 },
+          ...(hasTeamEvent ? [{ wch: 12 }] : []),
           { wch: 12 },
         ];
         const workbook = XLSX.utils.book_new();
@@ -3860,6 +3871,7 @@ export default function StatisticsPage() {
     const imageList = (images, className) =>
       images.map((src) => `<img src="${escapeHtml(src)}" class="${className}" />`).join("");
 
+    const hasTeamEvent = athletes.some((athlete) => athlete.isTeam);
     return `<!DOCTYPE html><html><head><meta charset="utf-8" />
       <style>
         @page { size: A4 portrait; margin: 10mm; }
@@ -3889,13 +3901,14 @@ export default function StatisticsPage() {
       <h1>Danh sách VĐV theo đơn vị</h1>
       <h2>${escapeHtml(tournament.name)}</h2>
       <div class="club-title"><strong>${escapeHtml(delegation.club)}</strong><span>${uniqueAthleteCount} VĐV / ${athletes.length} lượt đăng ký</span></div>
-      <table><thead><tr><th style="width:42px">STT</th><th>Họ tên</th><th style="width:78px">Giới tính</th>${isSchoolTournament ? '<th>Trường</th><th style="width:68px">Lớp</th>' : ""}<th>Hạng mục</th><th style="width:76px">Cân nặng</th></tr></thead>
+      <table><thead><tr><th style="width:42px">STT</th><th>Họ tên</th><th style="width:78px">Giới tính</th>${isSchoolTournament ? '<th>Trường</th><th style="width:68px">Lớp</th>' : ""}<th>Hạng mục</th>${hasTeamEvent ? '<th style="width:72px">Mã đội</th>' : ""}<th style="width:76px">Cân nặng</th></tr></thead>
       <tbody>${athletes.map((athlete, index) => `<tr>
         <td class="center">${index + 1}</td>
         <td><strong>${escapeHtml(athlete.name)}</strong></td>
         <td class="center">${athlete.gender === "male" ? "Nam" : athlete.gender === "female" ? "Nữ" : "—"}</td>
         ${isSchoolTournament ? `<td>${escapeHtml(athlete.school || "")}</td><td class="center">${escapeHtml(athlete.athleteClass || athlete.className || "")}</td>` : ""}
         <td>${escapeHtml(athlete.categoryName)}</td>
+        ${hasTeamEvent ? `<td class="center">${athlete.isTeam ? escapeHtml(athlete.teamCode || "-") : ""}</td>` : ""}
         <td class="center">${athlete.weight ? `${escapeHtml(athlete.weight)}kg` : ""}</td>
       </tr>`).join("")}</tbody></table>
       ${signatures.length > 0 ? `<div class="signature"><strong>BAN TỔ CHỨC</strong><div>${imageList(signatures, "")}</div></div>` : ""}
@@ -5551,35 +5564,42 @@ export default function StatisticsPage() {
                         ({new Set(allAth.map(getAthleteIdentityKey)).size} VĐV / {allAth.length} lượt đăng ký)
                       </span>
                     </h4>
-                    {isSelected && (
-                      <div className="table-responsive">
-                        <table
-                          className="stats-table"
-                          style={{ fontSize: "13px" }}
-                        >
-                          <thead>
-                            <tr>
-                              <th style={{ width: "40px" }}>STT</th>
-                              <th>Họ tên</th>
-                              <th>Giới tính</th>
-                              <th>Hạng mục</th>
-                              <th>Cân nặng</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {allAth.map((a, idx) => (
-                              <tr key={a.id || idx}>
-                                <td>{idx + 1}</td>
-                                <td style={{ fontWeight: 500 }}>{a.name}</td>
-                                <td>{a.gender === "male" ? "Nam" : (a.gender === "female" ? "Nữ" : "—")}</td>
-                                <td>{a.categoryName}</td>
-                                <td>{a.weight ? `${a.weight}kg` : "-"}</td>
+                    {isSelected && (() => {
+                      const hasTeamEvent = allAth.some((a) => a.isTeam);
+                      return (
+                        <div className="table-responsive">
+                          <table
+                            className="stats-table"
+                            style={{ fontSize: "13px" }}
+                          >
+                            <thead>
+                              <tr>
+                                <th style={{ width: "40px" }}>STT</th>
+                                <th>Họ tên</th>
+                                <th>Giới tính</th>
+                                <th>Hạng mục</th>
+                                {hasTeamEvent && <th>Mã đội</th>}
+                                <th>Cân nặng</th>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                            </thead>
+                            <tbody>
+                              {allAth.map((a, idx) => (
+                                <tr key={a.id || idx}>
+                                  <td>{idx + 1}</td>
+                                  <td style={{ fontWeight: 500 }}>{a.name}</td>
+                                  <td>{a.gender === "male" ? "Nam" : (a.gender === "female" ? "Nữ" : "—")}</td>
+                                  <td>{a.categoryName}</td>
+                                  {hasTeamEvent && (
+                                    <td>{a.isTeam ? (a.teamCode || "-") : "-"}</td>
+                                  )}
+                                  <td>{a.weight ? `${a.weight}kg` : "-"}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}

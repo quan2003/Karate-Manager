@@ -7,7 +7,16 @@ import {
 } from "../context/TournamentContext";
 import Modal from "../components/common/Modal";
 import ConfirmDialog from "../components/common/ConfirmDialog";
-import { exportAllBracketsToPDF, exportBatchBracketsToFolder } from "../services/pdfService";
+import {
+  exportAllBracketsToPDF,
+  exportBatchBracketsToFolder,
+  exportKataRegistrationFormPDF,
+  exportKataShortFormPDF,
+  exportKumiteTeamFormPDF,
+  exportParentCommitmentFormPDF,
+  exportUnitCommitmentFormPDF,
+  exportAthleteCommitmentFormPDF,
+} from "../services/pdfService";
 import {
   parseCategoriesExcel,
   generateCategoriesTemplate,
@@ -58,7 +67,7 @@ const categoryNameCollator = new Intl.Collator("vi", {
   sensitivity: "base",
   numeric: true,
 });
-const REGISTRATION_BASE_URL = "https://k-sport.net";
+const REGISTRATION_BASE_URL = "https://k-sport.net/dang-ky";
 const enableSingleBronzeCore = isSingleBronzeCoreEnabled();
 
 const normalizeCategorySortText = (value = "") =>
@@ -174,6 +183,7 @@ export default function TournamentPage() {
   const { activeHint, clearHint } = useOnboarding();
   const [editingId, setEditingId] = useState(null);
   const [showSplitPoolsModal, setShowSplitPoolsModal] = useState(false);
+  const [showFormsModal, setShowFormsModal] = useState(false);
   const [splitTargetCategory, setSplitTargetCategory] = useState(null);
   const [splitPoolsCount, setSplitPoolsCount] = useState(2);
   const [showModal, setShowModal] = useState(false);
@@ -1779,13 +1789,12 @@ export default function TournamentPage() {
         {/* ===== ACTION TOOLBAR - UNIFORM GRID ===== */}
         <div className="tournament-actions-toolbar">
           <button
-            className={`tournament-action-btn action-export ${activeHint === "export_krt" ? "hint-pulse" : ""}`}
-            onClick={() => { handleOpenKrtModal(); clearHint(); }}
-            title="Xuất file .krt cho HLV đăng ký"
-            data-hint="XUẤT FILE .KRT"
+            className="tournament-action-btn action-export"
+            onClick={() => setShowFormsModal(true)}
+            title="Tải các biểu mẫu đăng ký thi đấu (PDF)"
           >
-            <span className="action-icon">📤</span>
-            <span className="action-label">Xuất<br/>(.krt)</span>
+            <span className="action-icon">📝</span>
+            <span className="action-label">Biểu<br/>mẫu</span>
           </button>
 
           <button
@@ -3098,6 +3107,120 @@ export default function TournamentPage() {
               </button>
             </div>
           </form>
+        </Modal>
+
+        {/* Modal Biểu mẫu đăng ký thi đấu */}
+        <Modal
+          isOpen={showFormsModal}
+          onClose={() => setShowFormsModal(false)}
+          title="📝 Biểu mẫu đăng ký thi đấu"
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+            <div
+              style={{
+                background: "#f8fafc",
+                border: "1px solid #e2e8f0",
+                borderRadius: "10px",
+                padding: "10px 14px",
+                fontSize: "13.5px",
+                color: "#334155",
+                lineHeight: 1.45,
+              }}
+            >
+              Tên giải tự động điền trên phiếu (PDF A4):{" "}
+              <strong style={{ color: "#0f172a" }}>{tournament.name}</strong>
+            </div>
+
+            {[
+              {
+                title: "1. Phiếu đăng ký thi đấu Kata (102 bài)",
+                desc: "Có ô Cá nhân / Đồng đội, bảng 3 VĐV và đầy đủ 102 bài Kata",
+                onClick: () => exportKataRegistrationFormPDF(tournament.name),
+              },
+              {
+                title: "2. Phiếu đăng ký thi đấu Kata (rút gọn 26 bài)",
+                desc: "Có dòng 3 VĐV, Màu đai, Trận đấu thứ và bảng 26 bài Kata phổ biến",
+                onClick: () => exportKataShortFormPDF(tournament.name),
+              },
+              {
+                title: "3. Phiếu đăng ký thi đấu Kumite đồng đội",
+                desc: "2 phiếu trên 1 trang A4, ô Nam / Nữ, Gặp đội, Màu đai và bảng 5 VĐV",
+                onClick: () => exportKumiteTeamFormPDF(tournament.name),
+              },
+              {
+                title: "4. Bản cam kết của phụ huynh VĐV",
+                desc: "Tự động điền tên giải, ngày thi đấu và địa điểm tổ chức (1 trang A4)",
+                onClick: () => exportParentCommitmentFormPDF(tournament),
+              },
+              {
+                title: "5. Bản cam kết của đại diện đơn vị tham dự giải",
+                desc: "Mẫu cam kết dành cho trưởng đoàn / đại diện đơn vị tham dự giải",
+                onClick: () => exportUnitCommitmentFormPDF(tournament),
+              },
+              {
+                title: "6. Bản cam kết của VĐV tham dự giải (đủ 18 tuổi trở lên)",
+                desc: "Tự động điền tên giải, ngày thi đấu và địa điểm tổ chức",
+                onClick: () => exportAthleteCommitmentFormPDF(tournament),
+              },
+            ].map((item) => (
+              <button
+                key={item.title}
+                type="button"
+                onClick={item.onClick}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: "16px",
+                  padding: "14px 16px",
+                  background: "#ffffff",
+                  border: "1px solid #cbd5e1",
+                  borderRadius: "12px",
+                  textAlign: "left",
+                  cursor: "pointer",
+                  transition: "border-color 0.15s ease, background 0.15s ease",
+                }}
+                onMouseEnter={(e) => {
+                  e.currentTarget.style.borderColor = "#2563eb";
+                  e.currentTarget.style.background = "#f8fbff";
+                }}
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.borderColor = "#cbd5e1";
+                  e.currentTarget.style.background = "#ffffff";
+                }}
+              >
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontWeight: 700, fontSize: "14.5px", color: "#0f172a" }}>
+                    {item.title}
+                  </div>
+                  <div style={{ fontSize: "12.5px", color: "#64748b", marginTop: "4px", lineHeight: 1.35 }}>
+                    {item.desc}
+                  </div>
+                </div>
+                <span
+                  style={{
+                    flexShrink: 0,
+                    whiteSpace: "nowrap",
+                    padding: "7px 12px",
+                    borderRadius: "8px",
+                    background: "#eff6ff",
+                    border: "1px solid #bfdbfe",
+                    color: "#1d4ed8",
+                    fontWeight: 600,
+                    fontSize: "13px",
+                  }}
+                >
+                  📥 Tải PDF
+                </span>
+              </button>
+            ))}
+
+            <div className="modal-actions" style={{ marginTop: "6px" }}>
+              <button type="button" className="btn btn-secondary" onClick={() => setShowFormsModal(false)}>
+                Đóng
+              </button>
+            </div>
+          </div>
         </Modal>
 
         {/* Modal xuất KRT */}

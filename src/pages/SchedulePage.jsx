@@ -37,6 +37,7 @@ import {
 } from "../services/scheduleExportService";
 import { exportScheduleHorizontalToPDF } from "../services/scheduleHorizontalExportService";
 import { exportScheduleVerticalByMatToPDF } from "../services/scheduleVerticalByMatExportService";
+import { exportProgramSchedulePDF } from "../services/pdfService";
 import { useOnboarding } from "../context/OnboardingContext";
 import SmartScheduleProModal from "../components/SmartScheduleProModal";
 import { computeSigmaPageMap, validateScheduleLocally } from "../services/smartScheduleService";
@@ -1296,6 +1297,25 @@ export default function SchedulePage() {
             >
               ↕️ PDF Dọc Theo Thảm
             </button>
+            <button
+              className="btn btn-sm"
+              style={{background:'#ecfdf5',color:'#047857',border:'1px solid #a7f3d0'}}
+              onClick={() =>
+                exportProgramSchedulePDF(
+                  schedule,
+                  categories,
+                  customEvents,
+                  matCount,
+                  tournament,
+                  selectedDate,
+                  sessionConfig,
+                  tournamentDays
+                )
+              }
+              title="Xuất Chương trình thi đấu dạng văn bản 3 cột (Thời gian | Nội dung | Thực hiện) theo từng thảm"
+            >
+              📋 PDF Chương trình
+            </button>
             <div className="dropdown-container" style={{position:'relative', display:'inline-block'}}>
               <button 
                 className={`btn btn-sm ${isStepActive ? "hint-pulse" : ""}`} 
@@ -1542,7 +1562,9 @@ export default function SchedulePage() {
                                 <div key={`evt-${item.id}`} className="schedule-card event-card" style={{ borderLeftColor: '#f59e0b' }}>
                                   <div className="scard-time">
                                     <span className="scard-clock">🕐</span>
-                                    <span>{item.time}</span>
+                                    <span>
+                                      {item.time} - {addMinutesToTime(item.time, Math.max(5, Number(item.duration) || 30))}
+                                    </span>
                                   </div>
                                   <div className="scard-body">
                                     <div className="scard-name">
@@ -1919,7 +1941,15 @@ export default function SchedulePage() {
                       key={idx}
                       type="button"
                       className={`preset-btn ${eventForm.name === preset.name ? 'active' : ''}`}
-                      onClick={() => setEventForm(prev => ({ ...prev, name: preset.name, icon: preset.icon }))}
+                      onClick={() => {
+                        const defaultDuration = /nghỉ trưa/i.test(preset.name) ? 90 : 30;
+                        setEventForm(prev => ({
+                          ...prev,
+                          name: preset.name,
+                          icon: preset.icon,
+                          duration: defaultDuration,
+                        }));
+                      }}
                     >
                       {preset.icon} {preset.name}
                     </button>
@@ -1953,7 +1983,7 @@ export default function SchedulePage() {
 
             <div className="form-row">
               <div className="input-group">
-                <label className="input-label">Giờ *</label>
+                <label className="input-label">Giờ bắt đầu *</label>
                 <select
                   className="input"
                   value={eventForm.time}
@@ -1963,6 +1993,47 @@ export default function SchedulePage() {
                     <option key={t} value={t}>{t}</option>
                   ))}
                 </select>
+              </div>
+              <div className="input-group">
+                <label className="input-label">Đến giờ</label>
+                <select
+                  className="input"
+                  value={addMinutesToTime(eventForm.time, Math.max(5, Number(eventForm.duration) || 30))}
+                  onChange={(e) => {
+                    const [sh, sm] = eventForm.time.split(':').map(Number);
+                    const [eh, em] = e.target.value.split(':').map(Number);
+                    const diff = (eh * 60 + em) - (sh * 60 + sm);
+                    if (diff >= 5) {
+                      setEventForm(prev => ({ ...prev, duration: diff }));
+                    }
+                  }}
+                >
+                  {ALL_TIME_OPTIONS.filter(t => {
+                    const [sh, sm] = eventForm.time.split(':').map(Number);
+                    const [th, tm] = t.split(':').map(Number);
+                    return (th * 60 + tm) > (sh * 60 + sm);
+                  }).map(t => (
+                    <option key={t} value={t}>{t}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="form-row">
+              <div className="input-group">
+                <label className="input-label">Thời lượng (phút)</label>
+                <input
+                  type="number"
+                  className="input"
+                  min="5"
+                  max="480"
+                  step="5"
+                  value={eventForm.duration ?? 30}
+                  onChange={(e) => {
+                    const val = Math.max(5, parseInt(e.target.value, 10) || 30);
+                    setEventForm(prev => ({ ...prev, duration: val }));
+                  }}
+                />
               </div>
               <div className="input-group">
                 <label className="input-label">Thảm</label>

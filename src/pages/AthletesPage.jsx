@@ -20,6 +20,11 @@ import {
   getCloudAuthHeaders,
 } from "../services/cloudSyncService";
 import { collectOrphanClubsInTournament } from "../utils/clubNameNormalization";
+import { isTeamCategory } from "../utils/teamDraw";
+import {
+  getCategoryDrawParticipantCount,
+  getTournamentDrawMinimum,
+} from "../utils/drawEligibility";
 import { useOnboarding } from "../context/OnboardingContext";
 import appIcon from "../assets/icon.png";
 import * as XLSX from "xlsx";
@@ -110,9 +115,40 @@ export default function AthletesPage() {
 
   const orphanClubsInResults = collectOrphanClubsInTournament(tournament);
 
+  const categoryMetaById = useMemo(() => {
+    const minRequired = getTournamentDrawMinimum(tournament);
+    const map = new Map();
+    (tournament.categories || []).forEach((cat) => {
+      const isTeam = isTeamCategory(cat);
+      const count = getCategoryDrawParticipantCount(cat, tournament);
+      const hasAthletes = (cat.athletes || []).length > 0;
+      map.set(cat.id, {
+        count,
+        isTeam,
+        unitLabel: isTeam ? "đội" : "VĐV",
+        minRequired,
+        hasAthletes,
+        isInsufficient: count < minRequired,
+      });
+    });
+    return map;
+  }, [tournament]);
+
+  const insufficientWithAthletesCount = useMemo(() => {
+    let total = 0;
+    categoryMetaById.forEach((meta) => {
+      if (meta.hasAthletes && meta.isInsufficient) total += 1;
+    });
+    return total;
+  }, [categoryMetaById]);
+
   const filteredAthletes = useMemo(() => {
     return allAthletes.filter((a) => {
-      if (filterCategory !== "all" && a.categoryId !== filterCategory) return false;
+      if (filterCategory === "insufficient") {
+        if (!categoryMetaById.get(a.categoryId)?.isInsufficient) return false;
+      } else if (filterCategory !== "all" && a.categoryId !== filterCategory) {
+        return false;
+      }
       if (filterClub !== "all" && (a.club || "").trim() !== filterClub) return false;
       if (filterGender !== "all" && a.gender !== filterGender) return false;
       if (searchQuery.trim() !== "") {
@@ -128,7 +164,7 @@ export default function AthletesPage() {
       }
       return true;
     });
-  }, [allAthletes, filterCategory, filterClub, filterGender, searchQuery]);
+  }, [allAthletes, filterCategory, filterClub, filterGender, searchQuery, categoryMetaById]);
 
   const handleEdit = (athlete) => {
     // AthleteForm expects standard athlete object without categoryName inside
@@ -969,11 +1005,30 @@ export default function AthletesPage() {
               className="filter-select"
             >
               <option value="all">- Mọi hạng mục -</option>
-              {tournament.categories.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
+              <option
+                value="insufficient"
+                style={{ backgroundColor: "#fee2e2", color: "#b91c1c", fontWeight: 700 }}
+              >
+                ⚠️ Chưa đủ ĐK bốc thăm ({insufficientWithAthletesCount} nội dung)
+              </option>
+              {tournament.categories.map((c) => {
+                const meta = categoryMetaById.get(c.id);
+                const isInsufficient = Boolean(meta?.isInsufficient);
+                return (
+                  <option
+                    key={c.id}
+                    value={c.id}
+                    style={
+                      isInsufficient
+                        ? { backgroundColor: "#fee2e2", color: "#b91c1c", fontWeight: 600 }
+                        : undefined
+                    }
+                  >
+                    {c.name} — {meta?.count ?? 0} {meta?.unitLabel || "VĐV"}
+                    {isInsufficient ? " (Thiếu)" : ""}
+                  </option>
+                );
+              })}
             </select>
           </div>
           <div className="filter-group">
@@ -1001,6 +1056,26 @@ export default function AthletesPage() {
               <option value="female">Nữ</option>
             </select>
           </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() =>
+              setFilterCategory(
+                filterCategory === "insufficient" ? "all" : "insufficient"
+              )
+            }
+            title="Lọc nhanh các VĐV thuộc nội dung chưa đủ VĐV/đội tối thiểu để bốc thăm"
+            style={{
+              background:
+                filterCategory === "insufficient" ? "#dc2626" : "#fef2f2",
+              color: filterCategory === "insufficient" ? "#fff" : "#b91c1c",
+              border: "1px solid #fca5a5",
+              fontWeight: 600,
+              whiteSpace: "nowrap",
+            }}
+          >
+            ⚠️ Chưa đủ ĐK ({insufficientWithAthletesCount})
+          </button>
         </div>
 
         <div className="table-responsive" style={{ background: '#fff', borderRadius: '8px', boxShadow: '0 1px 3px rgba(0,0,0,0.1)'}}>
@@ -1037,9 +1112,34 @@ export default function AthletesPage() {
                     {isSchoolTournament && <td>{a.school || "—"}</td>}
                     {isSchoolTournament && <td>{a.athleteClass || a.className || "—"}</td>}
                     <td>
-                      <span className="cat-badge">
-                         {a.categoryName}
-                      </span>
+                      {(() => {
+                        const meta = categoryMetaById.get(a.categoryId);
+                        const isInsufficient = Boolean(meta?.isInsufficient);
+                        return (
+                          <span
+                            className="cat-badge"
+                            style={
+                              isInsufficient
+                                ? {
+                                    background: "#fef2f2",
+                                    color: "#b91c1c",
+                                    border: "1px solid #fecaca",
+                                  }
+                                : undefined
+                            }
+                            title={
+                              isInsufficient
+                                ? `Chưa đủ điều kiện bốc thăm: ${meta.count}/${meta.minRequired} ${meta.unitLabel}`
+                                : undefined
+                            }
+                          >
+                            {a.categoryName}
+                            {isInsufficient
+                              ? ` (${meta.count}/${meta.minRequired} ${meta.unitLabel})`
+                              : ""}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="actions-col">
                       <button
@@ -1328,17 +1428,63 @@ export default function AthletesPage() {
               </p>
               <div className="form-group">
                 <label>Chọn nội dung mới:</label>
-                <select
-                  className="form-control"
-                  value={targetCategory}
-                  onChange={(e) => setTargetCategory(e.target.value)}
-                >
-                  {tournament.categories.map(c => (
-                    <option key={c.id} value={c.id} disabled={c.id === movingAthlete.categoryId}>
-                      {c.name} {c.id === movingAthlete.categoryId ? "(Hiện tại)" : ""}
-                    </option>
-                  ))}
-                </select>
+                {(() => {
+                  const minRequired = getTournamentDrawMinimum(tournament);
+                  const selectedTarget = tournament.categories.find((c) => c.id === targetCategory);
+                  const selectedCount = selectedTarget ? getCategoryDrawParticipantCount(selectedTarget, tournament) : 0;
+                  const selectedIsTeam = selectedTarget ? isTeamCategory(selectedTarget) : false;
+                  const selectedInsufficient = selectedTarget && selectedCount < minRequired;
+                  return (
+                    <>
+                      <select
+                        className="form-control"
+                        value={targetCategory}
+                        onChange={(e) => setTargetCategory(e.target.value)}
+                      >
+                        {tournament.categories.map((c) => {
+                          const isTeam = isTeamCategory(c);
+                          const count = getCategoryDrawParticipantCount(c, tournament);
+                          const isInsufficient = count < minRequired;
+                          const unitLabel = isTeam ? "đội" : "VĐV";
+                          return (
+                            <option
+                              key={c.id}
+                              value={c.id}
+                              disabled={c.id === movingAthlete.categoryId}
+                              style={
+                                isInsufficient
+                                  ? { backgroundColor: "#fee2e2", color: "#b91c1c", fontWeight: 600 }
+                                  : { color: "#0f172a" }
+                              }
+                            >
+                              {c.name} — {count} {unitLabel}
+                              {isInsufficient ? " (Thiếu)" : ""}
+                              {c.id === movingAthlete.categoryId ? " (Hiện tại)" : ""}
+                            </option>
+                          );
+                        })}
+                      </select>
+                      {selectedTarget && (
+                        <div
+                          style={{
+                            marginTop: "8px",
+                            padding: "8px 10px",
+                            borderRadius: "8px",
+                            fontSize: "12.5px",
+                            fontWeight: 600,
+                            background: selectedInsufficient ? "#fef2f2" : "#f0fdf4",
+                            border: `1px solid ${selectedInsufficient ? "#fecaca" : "#bbf7d0"}`,
+                            color: selectedInsufficient ? "#b91c1c" : "#15803d",
+                          }}
+                        >
+                          {selectedInsufficient
+                            ? `⚠️ Nội dung đang chọn chỉ có ${selectedCount}/${minRequired} ${selectedIsTeam ? "đội" : "VĐV"} tối thiểu (chưa đủ bốc thăm)`
+                            : `✅ Nội dung đang chọn có ${selectedCount} ${selectedIsTeam ? "đội" : "VĐV"} (đủ điều kiện bốc thăm ≥ ${minRequired})`}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
               <div className="modal-actions" style={{ marginTop: "20px" }}>
                 <button className="btn btn-secondary" onClick={() => setMovingAthlete(null)}>

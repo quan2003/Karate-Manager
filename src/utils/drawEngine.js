@@ -44,20 +44,56 @@ function getClubKey(athlete, fallbackIndex) {
 }
 
 /**
- * Select and pair athletes for round one. Different-club pairs are consumed
- * first, so available BYEs cannot accidentally create an avoidable conflict.
+ * Select and pair athletes for round one fairly without biasing BYEs
+ * against larger clubs, while avoiding same-club Round 1 pairings when possible.
  */
 function selectCombatPairs(candidates, pairCount) {
+  if (pairCount <= 0 || candidates.length < 2) {
+    return { pairs: [], unusedAthletes: shuffle(candidates) };
+  }
+
+  const totalCombatNeeded = pairCount * 2;
+  const shuffled = shuffle(candidates);
+  const combatPool = shuffled.slice(0, totalCombatNeeded);
+  const unusedAthletes = shuffled.slice(totalCombatNeeded);
+
+  const countByClub = (list) => {
+    const counts = new Map();
+    list.forEach((athlete, idx) => {
+      const key = getClubKey(athlete, idx);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    return counts;
+  };
+
+  if (unusedAthletes.length > 0) {
+    const combatCounts = countByClub(combatPool);
+    for (let i = 0; i < combatPool.length; i++) {
+      const key = getClubKey(combatPool[i], i);
+      if ((combatCounts.get(key) || 0) > pairCount) {
+        const swapIdx = unusedAthletes.findIndex(
+          (u, uIdx) => (combatCounts.get(getClubKey(u, uIdx + 10000)) || 0) < pairCount
+        );
+        if (swapIdx !== -1) {
+          const incoming = unusedAthletes[swapIdx];
+          const inKey = getClubKey(incoming, swapIdx + 10000);
+          unusedAthletes[swapIdx] = combatPool[i];
+          combatPool[i] = incoming;
+          combatCounts.set(key, combatCounts.get(key) - 1);
+          combatCounts.set(inKey, (combatCounts.get(inKey) || 0) + 1);
+        }
+      }
+    }
+  }
+
   const clubGroups = new Map();
-  candidates.forEach((athlete, index) => {
+  combatPool.forEach((athlete, index) => {
     const key = getClubKey(athlete, index);
     if (!clubGroups.has(key)) clubGroups.set(key, []);
     clubGroups.get(key).push(athlete);
   });
 
-  const groups = shuffle([...clubGroups.values()]).map((group) =>
-    shuffle(group),
-  );
+  const groups = shuffle([...clubGroups.values()]).map((group) => shuffle(group));
   const pairs = [];
 
   while (pairs.length < pairCount) {
@@ -76,8 +112,57 @@ function selectCombatPairs(candidates, pairCount) {
 
   return {
     pairs,
-    unusedAthletes: groups.flat(),
+    unusedAthletes: shuffle(unusedAthletes),
   };
+}
+
+/**
+ * Compute the earliest round (2..numRounds) in which two Round 1 match indices can meet.
+ */
+function getMeetingRound(matchA, matchB, numRounds) {
+  let a = matchA;
+  let b = matchB;
+  for (let round = 2; round <= numRounds; round++) {
+    a = Math.floor(a / 2);
+    b = Math.floor(b / 2);
+    if (a === b) return round;
+  }
+  return numRounds;
+}
+
+/**
+ * Score how undesirable placing `clubKeys` at `candidateMatchIdx` is,
+ * heavily penalizing same-half / same-quarter placements with already-placed same-club athletes.
+ */
+function getBranchConflictScore(assignedClubsByMatch, candidateMatchIdx, clubKeys, numRounds) {
+  let score = 0;
+  for (const [otherMatchIdx, otherClubs] of assignedClubsByMatch.entries()) {
+    let sharedCount = 0;
+    for (const k of clubKeys) {
+      if (otherClubs.includes(k)) sharedCount++;
+    }
+    if (sharedCount === 0) continue;
+
+    const meetRound = getMeetingRound(candidateMatchIdx, otherMatchIdx, numRounds);
+    const penalty = Math.pow(4, numRounds - meetRound);
+    score += sharedCount * penalty;
+  }
+  return score;
+}
+
+function pickBestMatchForClubs(availableMatchIndices, assignedClubsByMatch, clubKeys, numRounds) {
+  let bestIdx = availableMatchIndices[0];
+  let bestScore = Infinity;
+
+  for (const matchIdx of availableMatchIndices) {
+    const score = getBranchConflictScore(assignedClubsByMatch, matchIdx, clubKeys, numRounds);
+    if (score < bestScore) {
+      bestScore = score;
+      bestIdx = matchIdx;
+      if (score === 0) break;
+    }
+  }
+  return bestIdx;
 }
 
 /**
@@ -179,29 +264,59 @@ export function generateBracket(athletes, options = {}) {
     unusedAthletes,
   } = selectCombatPairs(combatCandidates, numMatches - numByeMatches);
   const byeAthletes = [...protectedByeAthletes, ...unusedAthletes];
-  // Điền Bye Athletes vào các trận Bye Matches
-  // Lưu ý: Bye Match chỉ điền slot 1 (chẵn), slot 2 để trống
-  let currentByeAthIdx = 0;
-  // Duyệt theo thứ tự priority để đảm bảo Seed 1 vào đúng Match 0
-  for (const matchIdx of matchPriority) {
-    if (byeMatchIndices.has(matchIdx)) {
-      if (currentByeAthIdx < byeAthletes.length) {
-        slots[matchIdx * 2] = byeAthletes[currentByeAthIdx++];
-        // slots[matchIdx * 2 + 1] = null;
-      }
-    }
-  }
 
-  // Điền Combat Athletes vào các trận Full Matches
-  // Duyệt theo thứ tự priority (từ dưới lên hoặc trên xuống đều được, nhưng thường fill tiếp)
+  const availableByeMatches = matchPriority.filter((idx) => byeMatchIndices.has(idx));
+  const availableCombatMatches = matchPriority.filter((idx) => !byeMatchIndices.has(idx));
+  const assignedClubsByMatch = new Map();
 
-  let currentCombatPairIdx = 0;
-  for (const matchIdx of matchPriority) {
-    if (!byeMatchIndices.has(matchIdx)) {
-      const pair = combatPairs[currentCombatPairIdx++];
-      if (pair) [slots[matchIdx * 2], slots[matchIdx * 2 + 1]] = pair;
-    }
-  }
+  // Place protected seeded BYEs in top seed order, then place unseeded BYEs splitting same-club branches.
+  const protectedCount = protectedByeAthletes.length;
+  byeAthletes.forEach((athlete, idx) => {
+    if (availableByeMatches.length === 0) return;
+    const clubKeys = [getClubKey(athlete, idx)];
+    const chosenMatchIdx =
+      idx < protectedCount
+        ? availableByeMatches[0]
+        : pickBestMatchForClubs(availableByeMatches, assignedClubsByMatch, clubKeys, numRounds);
+
+    const removeAt = availableByeMatches.indexOf(chosenMatchIdx);
+    if (removeAt !== -1) availableByeMatches.splice(removeAt, 1);
+
+    slots[chosenMatchIdx * 2] = athlete;
+    assignedClubsByMatch.set(chosenMatchIdx, clubKeys);
+  });
+
+  // Place Round 1 combat pairs so same-club athletes are separated into opposite branches.
+  const clubFreq = new Map();
+  athletes.forEach((a, idx) => {
+    const k = getClubKey(a, idx);
+    clubFreq.set(k, (clubFreq.get(k) || 0) + 1);
+  });
+  const sortedCombatPairs = [...combatPairs].sort((p1, p2) => {
+    const max1 = Math.max(clubFreq.get(getClubKey(p1[0], 1)) || 1, clubFreq.get(getClubKey(p1[1], 2)) || 1);
+    const max2 = Math.max(clubFreq.get(getClubKey(p2[0], 3)) || 1, clubFreq.get(getClubKey(p2[1], 4)) || 1);
+    return max2 - max1;
+  });
+
+  sortedCombatPairs.forEach((pair, idx) => {
+    if (availableCombatMatches.length === 0) return;
+    const clubKeys = [
+      getClubKey(pair[0], idx * 2 + 100),
+      getClubKey(pair[1], idx * 2 + 101),
+    ];
+    const chosenMatchIdx = pickBestMatchForClubs(
+      availableCombatMatches,
+      assignedClubsByMatch,
+      clubKeys,
+      numRounds
+    );
+    const removeAt = availableCombatMatches.indexOf(chosenMatchIdx);
+    if (removeAt !== -1) availableCombatMatches.splice(removeAt, 1);
+
+    slots[chosenMatchIdx * 2] = pair[0];
+    slots[chosenMatchIdx * 2 + 1] = pair[1];
+    assignedClubsByMatch.set(chosenMatchIdx, clubKeys);
+  });
 
 
   // TẠO MATCHES OBJECTS

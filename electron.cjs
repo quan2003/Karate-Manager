@@ -823,21 +823,49 @@ function createWindow() {
   });
 }
 
+const activeScoreboardDisplays = new Set();
+
 // Xử lý mở cửa sổ mới (popup) cho tất cả webContents
 app.on("web-contents-created", (event, contents) => {
-  // Intercept the close button of the Kata audience window.  The external
-  // monitor stays occupied by the K-SPORT logo instead of revealing Windows.
+  // Intercept the close button of the audience window while its Admin is open.
+  // When Admin closes or another scoreboard display opens, close this display cleanly.
   contents.on("did-create-window", (childWindow, details) => {
     const isScoreboardDisplay =
       details.url.includes("kata-scoreboard/display.html") ||
       details.url.includes("kumite-scoreboard/display.html");
     if (!isScoreboardDisplay) return;
     const parentWindow = BrowserWindow.fromWebContents(contents);
+    let forceCloseDisplay = false;
+
+    const closeDisplayWindow = () => {
+      forceCloseDisplay = true;
+      if (!childWindow.isDestroyed()) {
+        childWindow.close();
+      }
+    };
+
+    // Close any previous Kumite/Kata display so switching modes never leaves an old screen on the TV.
+    for (const existing of activeScoreboardDisplays) {
+      if (existing.win !== childWindow) {
+        existing.forceClose();
+      }
+    }
+    const entry = { win: childWindow, forceClose: closeDisplayWindow };
+    activeScoreboardDisplays.add(entry);
+
+    if (parentWindow && !parentWindow.isDestroyed()) {
+      parentWindow.once("closed", closeDisplayWindow);
+    }
+
+    childWindow.on("closed", () => {
+      activeScoreboardDisplays.delete(entry);
+      if (parentWindow && !parentWindow.isDestroyed()) {
+        parentWindow.removeListener("closed", closeDisplayWindow);
+      }
+    });
 
     childWindow.on("close", (closeEvent) => {
-      // Once its Admin window is gone, the logo display is no longer needed
-      // and the operator may close it normally from the taskbar or title bar.
-      if (childWindow.isDestroyed() || !parentWindow || parentWindow.isDestroyed()) {
+      if (forceCloseDisplay || childWindow.isDestroyed() || !parentWindow || parentWindow.isDestroyed()) {
         return;
       }
 
@@ -1717,14 +1745,45 @@ function cleanupTempFile(filePath) {
  */
 ipcMain.handle(
   "pdf:printBracket",
-  async (event, { htmlContent, widthMM, heightMM, filename }) => {
+  async (event, { htmlContent, widthMM, heightMM, filename, pageFormat, dialogTitle }) => {
     let tmpFile = null;
     try {
       const result = await dialog.showSaveDialog(mainWindow, {
-        title: "Lưu sơ đồ thi đấu PDF",
+        title: dialogTitle || "Lưu sơ đồ thi đấu PDF",
         defaultPath: filename || "so_do_thi_dau.pdf",
         filters: [{ name: "PDF File", extensions: ["pdf"] }],
       });
+
+      if (result.canceled || !result.filePath) {
+        return { success: false, canceled: true };
+      }
+
+      if (pageFormat === "A4") {
+        const printWin = new BrowserWindow({
+          show: false,
+          width: 900,
+          height: 1200,
+          webPreferences: {
+            nodeIntegration: false,
+            contextIsolation: true,
+            offscreen: true,
+          },
+        });
+        tmpFile = writeTempHtml(htmlContent);
+        await printWin.loadFile(tmpFile);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const pdfBuffer = await printWin.webContents.printToPDF({
+          printBackground: true,
+          pageSize: "A4",
+          landscape: false,
+          margins: { top: 0.35, bottom: 0.35, left: 0.35, right: 0.35 },
+          preferCSSPageSize: true,
+        });
+        printWin.close();
+        cleanupTempFile(tmpFile);
+        fs.writeFileSync(result.filePath, pdfBuffer);
+        return { success: true, filePath: result.filePath };
+      }
 
       if (result.canceled || !result.filePath) {
         return { success: false, canceled: true };

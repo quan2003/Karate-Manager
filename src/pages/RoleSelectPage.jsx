@@ -180,7 +180,8 @@ function RoleSelectPage() {
             </button>
           </div>
 
-          {/* Coach Card */}
+          {/* Coach Card hidden: coaches now register directly via website */}
+          {false && (
           <div
             className="role-card coach-card"
             onClick={() => handleSelectRole(ROLES.COACH)}
@@ -204,6 +205,7 @@ function RoleSelectPage() {
             <button className="role-btn coach-btn">Vào với vai trò HLV</button>
           </div>
 
+          )}
           <div className="role-card display-card" onClick={() => handleSelectRole(ROLES.DISPLAY)}>
             <div className="role-icon"><div className="role-icon-badge display-icon"><Monitor size={38} strokeWidth={2.4} /></div></div>
             <h2>Trình chiếu</h2>

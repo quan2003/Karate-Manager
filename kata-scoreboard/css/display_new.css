@@ -1,3 +1,7 @@
+:root {
+  --font-scale: 1;
+}
+
 * {
   margin: 0;
   padding: 0;
@@ -80,12 +84,12 @@ body {
 }
 
 .aka-color {
-  background: #9b0300;
+  background: #9e0000;
   border-right: 5px solid #ff0000;
 }
 
 .ao-color {
-  background: #2a41ff;
+  background: #2947f9;
   border-right: 5px solid #0000ff;
 }
 
@@ -109,7 +113,7 @@ body {
 }
 
 .athlete-name {
-  font-size: 4.2vw;
+  font-size: calc(4.2vw * var(--font-scale));
   font-weight: 900;
   color: white;
   text-transform: uppercase;
@@ -118,7 +122,7 @@ body {
 }
 
 .unit-name {
-  font-size: 2.2vw;
+  font-size: calc(2.2vw * var(--font-scale));
   color: #aaa;
   font-weight: bold;
   text-transform: uppercase;
@@ -182,8 +186,8 @@ body {
   box-shadow: 0 5px 15px rgba(0, 0, 0, 0.5);
 }
 
-.winner-header.aka { background: #9b0300; }
-.winner-header.ao { background: #2a41ff; }
+.winner-header.aka { background: #9e0000; }
+.winner-header.ao { background: #2947f9; }
 
 .winner-body {
   flex: 1;
@@ -253,6 +257,6 @@ body {
 .timer-deciseconds { font-size: 0.32em; margin-left: 0.08em; vertical-align: baseline; }
 
 @media (max-width: 1024px) {
-  .athlete-name { font-size: 7vw; }
-  .unit-name { font-size: 3.5vw; }
+  .athlete-name { font-size: calc(7vw * var(--font-scale)); }
+  .unit-name { font-size: calc(3.5vw * var(--font-scale)); }
 }

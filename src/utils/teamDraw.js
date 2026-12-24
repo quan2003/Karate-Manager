@@ -35,6 +35,9 @@ function classifyCompetitionValue(value, booleanField = false) {
 }
 
 export function getCategoryCompetitionType(category = {}) {
+  if (!category || typeof category !== "object") {
+    return "individual";
+  }
   // The explicit wording in the category name is authoritative. This protects
   // legacy/imported individual categories whose stale metadata says isTeam=true,
   // and team categories whose stale metadata says isTeam=false.
@@ -66,18 +69,20 @@ function sanitizeIdPart(value) {
 }
 
 export function getTeamSizeForCategory(category = {}, tournament = {}) {
-  const name = normalizeText(category.name);
-  const type = normalizeText(category.type);
+  const safeCategory = category && typeof category === "object" ? category : {};
+  const safeTournament = tournament && typeof tournament === "object" ? tournament : {};
+  const name = normalizeText(safeCategory.name);
+  const type = normalizeText(safeCategory.type);
   const isKata = type === "kata" || name.includes("kata");
-  const gender = normalizeText(category.gender);
+  const gender = normalizeText(safeCategory.gender);
   const isFemale = gender === "female" || /\bnu\b/.test(name);
-  const settings = tournament.teamMedalsSettings || {};
-  const teamConfig = category.teamConfig || {};
+  const settings = safeTournament.teamMedalsSettings || {};
+  const teamConfig = safeCategory.teamConfig || {};
   const categoryMain = Number(teamConfig.main);
   const categoryReserve = Number(teamConfig.reserve);
   const categorySize = categoryMain > 0
     ? categoryMain + Math.max(0, categoryReserve || 0)
-    : Number(category.teamSize);
+    : Number(safeCategory.teamSize);
   const configuredSize = categorySize > 0
     ? categorySize
     : isKata

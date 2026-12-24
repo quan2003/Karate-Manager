@@ -39,6 +39,9 @@ function updateDisplay() {
 
   document.body.classList.toggle("team-mode", state.contentType === "team");
 
+  const fontScale = (Number(state.globalFontScale) || 100) / 100;
+  document.documentElement.style.setProperty("--font-scale", String(fontScale));
+
   // Header update
   if (document.getElementById("tournamentTitle")) {
     document.getElementById("tournamentTitle").textContent = state.tournamentTitle || "";
@@ -62,7 +65,7 @@ function updateDisplay() {
       if (state.sponsorLogos.systemLogo) {
         const img = document.createElement("img");
         img.src = state.sponsorLogos.systemLogo;
-        img.style.height = "12vh";
+        img.style.height = "clamp(110px, 19vh, 240px)";
         img.style.width = "auto";
         img.style.objectFit = "contain";
         logoContainer.appendChild(img);
@@ -71,7 +74,7 @@ function updateDisplay() {
         state.sponsorLogos.sponsors.forEach(src => {
           const img = document.createElement("img");
           img.src = src;
-          img.style.height = "12vh";
+          img.style.height = "clamp(110px, 19vh, 240px)";
           img.style.width = "auto";
           img.style.objectFit = "contain";
           logoContainer.appendChild(img);
@@ -81,7 +84,7 @@ function updateDisplay() {
       // Fallback to Logo_den.png if no sponsors
       const img = document.createElement("img");
       img.src = "../public/Logo_den.png";
-      img.style.height = "12vh"; // Increased from 70px to 12vh for better visibility
+      img.style.height = "clamp(110px, 19vh, 240px)"; // Increased from 70px to 12vh for better visibility
       img.style.width = "auto";
       img.style.objectFit = "contain";
       logoContainer.appendChild(img);
