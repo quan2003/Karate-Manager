@@ -1,7 +1,7 @@
 {
   "name": "k-sport",
   "private": true,
-  "version": "3.0.15",
+  "version": "3.0.16",
   "type": "module",
   "main": "electron.cjs",
   "author": "K-SPORT",
@@ -126,5 +126,5 @@
       "target": "AppImage"
     }
   },
-  "buildDate": "22/11/2026"
+  "buildDate": "24/12/2026"
 }
